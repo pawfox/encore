@@ -101,6 +101,23 @@ class TrimTests(unittest.TestCase):
         coder._trim(h, 10_000)
         self.assertTrue(h[-1]["content"].endswith("x" * 99_000))
 
+    def test_one_long_request_drops_its_oldest_steps(self):
+        # One request followed by hundreds of small tool steps: no earlier turn to drop, nothing long to shorten.
+        h = [{"role": "user", "content": "watch the build"}]
+        for n in range(300):
+            h.append({"role": "assistant", "content": "checking " + "." * 200,
+                      "tool_calls": [{"id": f"c{n}", "type": "function", "function": {"name": "run", "arguments": '{"cmd": "status"}'}}]})
+            h.append({"role": "tool", "tool_call_id": f"c{n}", "content": "still running"})
+        coder._trim(h, 20_000)
+        self.assertLessEqual(sum(coder._size(m) for m in h), 20_000)
+        self.assertEqual(h[0]["role"], "user")
+        self.assertTrue(h[0]["content"].startswith("watch the build"))
+        self.assertIn("earlier steps of this request were removed", h[0]["content"])
+        self.assertEqual(h[1]["role"], "assistant")          # every tool result still follows its call
+        self.assertEqual(h[-1]["tool_call_id"], "c299")      # the latest steps are kept
+        calls = {c["id"] for m in h if m.get("tool_calls") for c in m["tool_calls"]}
+        self.assertTrue(all(m["tool_call_id"] in calls for m in h if m["role"] == "tool"))
+
 
 if __name__ == "__main__":
     unittest.main()

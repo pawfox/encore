@@ -360,6 +360,30 @@ def _trim(history: list, budget: int):
         first = history[0]
         if isinstance(first.get("content"), str) and not first["content"].startswith(note):
             first["content"] = note + "\n\n" + first["content"]
+    if total <= budget:
+        return
+    # Still too long: the latest request itself ran for many steps. Drop its oldest steps (a reply with the
+    # tool results that answer it), keeping the request and the most recent steps.
+    start = next((i + 1 for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"), 0)
+    steps, i = [], start
+    while i < len(history):
+        end = i + 1
+        while end < len(history) and history[end].get("role") == "tool":
+            end += 1
+        steps.append((i, end))
+        i = end
+    drop_to = start
+    for begin, end in steps[:-KEEP_RECENT_TOOL_RESULTS]:
+        if total <= budget:
+            break
+        total -= sum(_size(m) for m in history[begin:end])
+        drop_to = end
+    if drop_to > start:
+        del history[start:drop_to]
+        note = "[The earlier steps of this request were removed to fit the model's context. Check the current state with tools before relying on what you did before.]"
+        request = history[start - 1] if start else None
+        if request and isinstance(request.get("content"), str) and not request["content"].endswith(note):
+            request["content"] += "\n\n" + note
 
 
 def _context_text(ctx: dict | None) -> str:
