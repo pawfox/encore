@@ -696,8 +696,9 @@ def _display_args(name: str, args: dict) -> dict:
     """What the dashboard shows about a call (file contents are left out; the diff covers them)."""
     shown = {k: v for k, v in args.items() if k not in ("content", "old_text", "new_text")}
     for k, v in shown.items():
-        if isinstance(v, str) and len(v) > 2000:
-            shown[k] = v[:2000] + "…"
+        cap = 20_000 if k == "command" else 2000     # a command is shown whole when its step is opened
+        if isinstance(v, str) and len(v) > cap:
+            shown[k] = v[:cap] + "…"
     return shown
 
 

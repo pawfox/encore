@@ -417,7 +417,7 @@ function markdownBlocks(src) {
   return out;
 }
 function flash(btn, label) { const old = btn.innerHTML; btn.innerHTML = icon("check") + (label || ""); setTimeout(() => btn.innerHTML = old, 1300); }
-window.copyCode = (btn) => { navigator.clipboard.writeText(btn.closest("pre").querySelector("code").innerText); flash(btn, "Copied"); };
+window.copyCode = (btn) => copyCommand(btn, btn.closest("pre").querySelector("code").innerText, "Copied");
 
 // ---------------------------------------------------------------- small helpers
 const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
@@ -833,7 +833,7 @@ function fillAssistant(wrap, m, live, opts = {}) {
     (m.model ? `<span class="reply-model" title="${esc(m.model)}">${esc(m.model.split("/").pop())}</span>` : "") +
     (m.stats ? `<span class="stats">${esc(m.stats)}</span>` : "");
   const cp = actions.querySelector("[data-copy]");
-  if (cp) cp.onclick = () => { navigator.clipboard.writeText(answer); flash(cp); };
+  if (cp) cp.onclick = () => copyCommand(cp, answer);
 }
 // Errors live in m.error, never in the text: a paragraph starting with ⚠️ is the model's own words.
 function splitReplyError(m) {
@@ -859,7 +859,7 @@ function userEl(content, opts = {}) {
     const img = document.createElement("img"); img.src = src; img.alt = "Attached image"; img.className = "message-image"; bubble.appendChild(img);
   }
   const [cp, ed] = wrap.querySelectorAll(".msg-actions button");
-  cp.onclick = () => { navigator.clipboard.writeText(content); flash(cp); };
+  cp.onclick = () => copyCommand(cp, content);
   if (ed) ed.onclick = opts.onEdit;
   return wrap;
 }
@@ -2276,7 +2276,7 @@ async function deviceNotificationPanel(panel) {
       <label for="deviceBase" style="margin-top:14px;display:block">encore address (optional)</label><input class="field" id="deviceBase" value="${esc(config.base_url)}" placeholder="https://your-encore-address"><p class="sub">Use an address your devices can reach.</p>
       <div class="row"><button class="btn sm" id="saveDeviceNotif">Save</button><button class="btn ghost sm" id="testDeviceNotif" ${config.enabled ? "" : "disabled"}>Send test</button></div><div class="meta" id="deviceNotifStatus" role="status" style="margin-top:10px"></div>`;
     $("copyDeviceTopic").onclick = async () => {
-      try { await navigator.clipboard.writeText(config.topic); $("deviceNotifStatus").textContent = "Topic copied."; }
+      try { await copyText(config.topic); $("deviceNotifStatus").textContent = "Topic copied."; }
       catch { $("deviceTopic").select(); $("deviceNotifStatus").textContent = "Press Ctrl+C to copy the selected topic."; }
     };
     $("saveDeviceNotif").onclick = async () => {
@@ -2757,10 +2757,12 @@ function closePairing() {
   clearInterval(S.pairing?.timer); S.pairing = null; $("pairBox").innerHTML = ""; renderDevices();
 }
 
-async function copyCommand(btn, text) {
+// navigator.clipboard only exists on HTTPS and localhost, so every copy button goes through copyText,
+// which falls back to the older copy command when encore is opened over plain HTTP (e.g. http://nas:8080).
+async function copyCommand(btn, text, label) {
   try { await copyText(text); }
-  catch { toast("Couldn't copy. Select the command and copy it yourself."); return; }
-  flash(btn);
+  catch { toast("Couldn't copy. Select the text and copy it yourself."); return; }
+  flash(btn, label);
 }
 
 async function copyText(text) {
@@ -2769,9 +2771,11 @@ async function copyText(text) {
   }
   const ta = document.createElement("textarea");
   ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-  document.body.appendChild(ta); ta.select();
+  const focused = document.activeElement;
+  document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
   const ok = document.execCommand("copy");
   ta.remove();
+  focused?.focus?.({ preventScroll: true });
   if (!ok) throw new Error("copy failed");
 }
 
@@ -3003,7 +3007,7 @@ function renderCodeMsg(i) {
     (m.model ? `<span class="reply-model" title="${esc(m.model)}">${esc(m.model.split("/").pop())}</span>` : "") +
     (m.stats ? `<span class="stats">${esc(m.stats)}</span>` : ""))) {
     const cp = actions.querySelector("[data-copy]");
-    if (cp) cp.onclick = () => { navigator.clipboard.writeText(text); flash(cp); };
+    if (cp) cp.onclick = () => copyCommand(cp, text);
   }
 }
 
@@ -3090,8 +3094,11 @@ function renderCodeStep(pe, st) {
   } else if (st.diff) bodyHtml = diffHtml(st.diff);
   else if (st.tool === "run_command" || st.tool === "process") {
     const out = st.status === "running" ? st.live : st.output;
-    if (out) bodyHtml = `<pre class="term">${esc(out)}</pre>`;
-    else if (st.status === "running") bodyHtml = `<pre class="term faint">Waiting for output…</pre>`;
+    // The label above cuts a long command off, so the open step starts with all of it.
+    const cmd = st.tool === "run_command" && st.args?.command ? `<span class="term-cmd">$ ${esc(st.args.command)}${st.args.cwd ? `\n# in ${esc(st.args.cwd)}` : ""}</span>\n` : "";
+    if (out) bodyHtml = `<pre class="term">${cmd}${esc(out)}</pre>`;
+    else if (st.status === "running") bodyHtml = `<pre class="term">${cmd}<span class="faint">Waiting for output…</span></pre>`;
+    else if (cmd) bodyHtml = `<pre class="term">${cmd}<span class="faint">(no output)</span></pre>`;
   } else if (st.results?.length) bodyHtml = `<div class="res">${st.results.map(r => chip(r.url, r.title)).join("")}</div>`;
   else if (st.preview && st.tool !== "read_file") bodyHtml = `<pre class="term">${esc(st.preview)}</pre>`;
   if (st.error && st.tool !== "run_command") bodyHtml += `<div class="cstep-error">${esc(st.error)}</div>`;

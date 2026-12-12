@@ -842,6 +842,7 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .cstep pre.term, .cstep pre.diff { margin: 0; padding: 10px 12px; max-height: 360px; overflow: auto; font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
   font-size: 12px; line-height: 1.5; background: var(--code); white-space: pre; }
 .cstep pre.term { white-space: pre-wrap; word-break: break-word; }
+.cstep pre.term .term-cmd { display: block; color: var(--text); font-weight: 600; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--border); }
 .cstep pre.diff span { display: block; min-width: max-content; padding: 0 4px; border-radius: 3px; }
 .cstep pre.diff .add { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--text); }
 .cstep pre.diff .del { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--text); }
