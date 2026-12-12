@@ -234,6 +234,47 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("tracker__close_issue", ro)
             self.assertFalse([n for n in (t["function"]["name"] for t in coder.tool_specs("auto", False, coder.app_tools({}))) if "__" in n])
 
+    async def test_repeating_the_same_call_is_warned_then_stopped(self):
+        did = devices.pair(devices.create_pairing(1)["code"], "d", {"shell": "bash"})["device_id"]
+        device = db.one("SELECT * FROM devices WHERE id=?", did)
+        cid = db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'fake','openai','http://x/v1','m')")
+        rounds = []
+
+        async def fake_stream(client, connection, body, local, **kwargs):
+            rounds.append(body)
+            if "tools" in body:     # a model stuck checking the same thing forever
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{len(rounds)}", "function": {
+                    "name": "run_command", "arguments": '{"command": "systemctl status app"}'}}]}, "finish_reason": "tool_calls"}]}
+            else:
+                yield {"choices": [{"delta": {"content": "It never came up; here's what I found."}, "finish_reason": "stop"}]}
+
+        async def agent_loop():
+            while True:
+                for cmd in await devices.poll(device, [], None):
+                    out = {"_context": ("{}", {"context": {"cwd": "/w", "listing": "x"}})}.get(cmd["tool"], ("inactive\n[exit code 3]", {"exit_code": 3, "output": "inactive", "secs": 0.1}))
+                    devices.deliver_result(device, {"id": cmd["id"], "ok": True, "output": out[0], "display": out[1]})
+
+        bot = asyncio.create_task(agent_loop())
+        await asyncio.sleep(0)
+        with patch.object(providers, "stream", fake_stream), patch.object(providers, "loaded_context", return_value=None):
+            s = coder.create(1, did, "/w", "auto", {"connection_id": cid, "model": "m"})
+            run = coder.start_turn(s, "start the app")
+            await asyncio.wait_for(run.task, 10)
+        bot.cancel()
+        self.assertEqual(len(rounds), coder.REPEAT_STOP + 1)     # five calls, then one round with no tools
+        self.assertNotIn("tools", rounds[-1])
+        results = [m["content"] for m in s["history"] if m["role"] == "tool"]
+        self.assertIn("exact call 3 times", results[2])
+        self.assertNotIn("exact call", results[1])
+        self.assertIn("tools are switched off", results[-1])
+        self.assertTrue(any(p["type"] == "notice" and "repeating" in p["text"] for p in s["messages"][-1]["parts"]))
+
+    def test_rerunning_a_call_whose_result_changed_is_not_a_repeat(self):
+        repeats, call = {}, {"function": {"name": "run_command", "arguments": '{"command": "make test"}'}}
+        self.assertEqual([coder._count_repeat(repeats, call, f"{n} failing") for n in (3, 2, 1, 0)], [1, 1, 1, 1])
+        same = {"function": {"name": "run_command", "arguments": '{ "command":"make test" }'}}   # spacing doesn't matter
+        self.assertEqual(coder._count_repeat(repeats, same, "0 failing"), 2)
+
     async def test_repair_history_after_stop(self):
         h = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]},
              {"role": "tool", "tool_call_id": "a", "content": "ok"}]

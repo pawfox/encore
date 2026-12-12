@@ -22,6 +22,8 @@ MODEL_RESULT_CHARS = 30_000      # one tool result, as the model sees it
 CHARS_PER_TOKEN = 3
 MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
+REPEAT_WARN = 3                  # the same call with the same result this often in one request: warn the model
+REPEAT_STOP = 5                  # ...this often: take its tools away so it wraps up instead of looping
 DEFAULT_CONTEXT_CHARS = 200_000
 REPLY_RESERVE_TOKENS = 4096
 HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
@@ -548,6 +550,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     calls_used, tokens, gen_s, overflow_retries, shrink = 0, 0, 0.0, 0, 1
     tool_budget = limits.get()["coding"]
     started = time.perf_counter()
+    repeats, looping = {}, False
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
             apps = app_tools(opts)
@@ -644,7 +647,15 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         result = f"Error: start at most {MAX_HELPERS} helpers at once. Start this one after the others report back."
                     else:
                         result = await _run_call(run, idx, call, names)
-                    s["history"].append({"role": "tool", "tool_call_id": call["id"], "content": result[:MODEL_RESULT_CHARS]})
+                    result = result[:MODEL_RESULT_CHARS]
+                    seen = _count_repeat(repeats, call, result)
+                    if seen >= REPEAT_STOP:
+                        looping = True
+                    elif seen == REPEAT_WARN:
+                        result += (f"\n\n[You have run this exact call {seen} times in this request and got the same result each "
+                                   "time. Running it again won't change it. Use what you have, try a different approach, or stop "
+                                   "and tell the user what's blocking you.]")
+                    s["history"].append({"role": "tool", "tool_call_id": call["id"], "content": result})
                     _maybe_save(run)
             finally:
                 pending = [t for t in helpers.values() if not t.done()]
@@ -652,11 +663,33 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     t.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
-            if calls_used >= tool_budget:
+            if looping and calls_used < tool_budget:
+                calls_used = tool_budget     # no tools next round
+                s["history"][-1]["content"] += ("\n\n[You are repeating the same tool calls and getting the same results, so tools "
+                                                "are switched off for the rest of this request. Don't call more tools: tell the user "
+                                                "what you did, what's verified, and what's blocking you so they can decide.]")
+                msg["parts"].append({"type": "notice", "text": "The agent kept repeating the same tool calls, so encore stopped it."})
+            elif calls_used >= tool_budget:
                 s["history"][-1]["content"] += ("\n\n[Tool budget for this turn is used up. Don't call more tools: summarize what "
                                                 "you did, what's verified, and what's left so the user can continue.]")
     if tokens and gen_s:
         msg["stats"] = f"{tokens / gen_s:.1f} tok/s · {agent._duration(time.perf_counter() - started)} · {calls_used} tool call{'s' if calls_used != 1 else ''}"
+
+
+def _count_repeat(repeats: dict, call: dict, result: str) -> int:
+    """How often this request has made this call (same tool, same arguments) and got this same result.
+
+    The result is part of the key so that re-running tests after an edit, which changes what they print,
+    doesn't count: only calls that can't tell the model anything new do.
+    """
+    fn = call["function"]
+    try:
+        args = json.dumps(json.loads(fn["arguments"] or "{}"), sort_keys=True)
+    except ValueError:
+        args = fn["arguments"]
+    key = (fn["name"], args, result)
+    repeats[key] = repeats.get(key, 0) + 1
+    return repeats[key]
 
 
 def _display_args(name: str, args: dict) -> dict:
