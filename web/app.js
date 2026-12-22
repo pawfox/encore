@@ -1163,7 +1163,7 @@ function saveDefaultModel() {
 function selectedConnection() { return S.connections.find(connection => connection.id === S.connectionId); }
 // Model for the selected connection (null for local).
 function currentModel() { return selectedConnection() ? S.modelName || null : null; }
-S.connectionModels = {}; // connection id -> { status: "loading" | "ok" | "error", models: [] }
+S.connectionModels = {}; // connection id -> { status: "loading" | "ok" | "error", models: [], loading, checked }
 // An endpoint's models, plus one already in use.
 // What different servers' names for one model share (as backend/pool.py model_key): LM Studio's
 // "qwen/qwen3.5-9b" and Ollama's "qwen3.5:9b" are the same model.
@@ -1203,14 +1203,18 @@ async function ensureModelPicked() {
 // Embedding models can't chat; hide them from pickers.
 const isEmbeddingModel = id => /embed/i.test(id);
 function chatModels(models) { return models.filter(m => !isEmbeddingModel(m)); }
-function ensureConnectionModels(force = false) {
+// A server can swap the model it runs at any time, so its list is asked for again once it's a few seconds old.
+// The old list stays up while the new one loads.
+const MODEL_LIST_FRESH_MS = 5000;
+function ensureConnectionModels() {
   return Promise.all(S.connections.map(async connection => {
-    const cached = S.connectionModels[connection.id];
-    if (cached && !force && cached.status !== "error") return cached.promise;
-    const entry = S.connectionModels[connection.id] = { status: "loading", models: cached?.models || [] };
+    const entry = S.connectionModels[connection.id] ||= { status: "loading", models: [], loading: false, checked: 0 };
+    if (entry.loading || (entry.status === "ok" && Date.now() - entry.checked < MODEL_LIST_FRESH_MS)) return entry.promise;
+    entry.loading = true;
     entry.promise = api(`/api/model-connections/${connection.id}/models`)
       .then(result => { entry.status = "ok"; entry.models = chatModels(result.models).sort((a, b) => a.localeCompare(b)); })
-      .catch(() => { entry.status = "error"; });
+      .catch(() => { entry.status = "error"; })
+      .finally(() => { entry.loading = false; entry.checked = Date.now(); });
     await entry.promise;
     if ($("modelSelectMenu").matches(":popover-open")) renderModelMenu();
   }));
