@@ -383,9 +383,9 @@ def _counter(connection):
     return None
 
 
-async def _count_template(client, root, hdrs, messages, tools, kwargs):
+async def _count_template(client, root, hdrs, model, messages, tools, kwargs):
     """llama.cpp: render through the chat template (/apply-template), then /tokenize. "missing" when it can't."""
-    payload = {"messages": messages, "chat_template_kwargs": kwargs or {}}
+    payload = {"model": model, "messages": messages, "chat_template_kwargs": kwargs or {}}     # servers with several models need the name
     if tools:
         payload["tools"] = tools
     rendered = await client.post(root + "/apply-template", json=payload, headers=hdrs, timeout=15)
@@ -401,7 +401,7 @@ async def _count_template(client, root, hdrs, messages, tools, kwargs):
         return len(data["tokens"])
     if not isinstance(data.get("prompt"), str):
         return "missing"
-    counted = await client.post(root + "/tokenize", json={"content": data["prompt"]}, headers=hdrs, timeout=15)
+    counted = await client.post(root + "/tokenize", json={"model": model, "content": data["prompt"]}, headers=hdrs, timeout=15)
     if counted.status_code in (404, 405, 501):
         return "missing"
     if counted.status_code != 200:
@@ -447,7 +447,7 @@ async def count_tokens(client, connection, messages, tools=None, kwargs=None) ->
     messages = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
     for way in [_count_via[key]] if key in _count_via else ["template", "anthropic"]:
         try:
-            n = await (_count_template(client, root, hdrs, messages, tools, kwargs) if way == "template"
+            n = await (_count_template(client, root, hdrs, model, messages, tools, kwargs) if way == "template"
                        else _count_anthropic(client, root, hdrs, model, messages, tools))
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return None    # transient, or a message it can't convert; don't mark the server as unable

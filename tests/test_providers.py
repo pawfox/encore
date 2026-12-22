@@ -136,6 +136,17 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         result=[event async for event in providers.completions(Client(),connection,body)]
         outgoing=captured[0][1]['json'];self.assertEqual(outgoing['model'],'test-model');self.assertNotIn('top_k',outgoing);self.assertNotIn('chat_template_kwargs',outgoing)
         self.assertEqual(captured[0][1]['headers']['Authorization'],'Bearer FAKE');self.assertEqual(result[0]['choices'][0]['delta']['content'],'Hello')
+    async def test_temperature_reaches_local_servers_only(self):
+        body={'messages':[{'role':'user','content':'Hi'}],'temperature':0.8,'chat_template_kwargs':{'enable_thinking':False,'reasoning_effort':'off'}}
+        for kind,url,mode,sent in (('openai','http://100.101.2.3:11500/v1','openai',True),('openai','http://pc.tail1.ts.net/v1','auto',True),
+                                   ('llama','http://192.168.1.5:8080/v1','openai',True),('openai','https://api.example.com/v1','openai',False),
+                                   ('openai','http://100.200.2.3/v1','auto',False)):
+            captured=[]
+            class Client:
+                def stream(self,*args,**kwargs):captured.append(kwargs['json']);return Response([{'choices':[{'delta':{'content':'Hello'},'finish_reason':'stop'}]}])
+            connection={'kind':kind,'model':'m','base_url':url,'api_key':'','reasoning_mode':mode,'max_tokens':100}
+            [event async for event in providers._send(Client(),connection,body)]
+            self.assertEqual(captured[0].get('temperature'),0.8 if sent else None,url)
     async def test_native_anthropic_images_tools_thinking_signatures_and_usage(self):
         connection={'kind':'anthropic','model':'claude-test','base_url':'https://example.test/v1','api_key':'FAKE','reasoning_mode':'anthropic_adaptive','max_tokens':4096}
         first=[{'type':'message_start','message':{'usage':{'input_tokens':10,'cache_read_input_tokens':2,'cache_creation_input_tokens':3,'output_tokens':0}}},

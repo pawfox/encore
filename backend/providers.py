@@ -106,15 +106,18 @@ def can_edit(row, user_id):
     return row["user_id"] == user_id and (not policy()["admins_only"] or _is_admin(user_id))
 
 
+TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _own_network(url):
-    """True for servers on this machine or the local network, which ignore request fields they don't know."""
+    """True for servers on this machine, the local network or Tailscale, which ignore request fields they don't know."""
     host = (urlsplit(url).hostname or "").lower()
     try:
         address = ipaddress.ip_address(host)
-        return address.is_private or address.is_loopback or address.is_link_local
+        return address.is_private or address.is_loopback or address.is_link_local or address in TAILSCALE
     except ValueError:
         # localhost, mDNS and home-network names, and Docker service names such as "ollama"
-        return host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa"))
+        return host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"))
 
 
 def share_proxy():
@@ -579,7 +582,9 @@ async def _send(client, connection, body):
         mode=thinking_mode(connection)
         if mode in ("llama","both"):outgoing["chat_template_kwargs"]=body["chat_template_kwargs"]
         if mode in ("openai","both"):outgoing["reasoning_effort"]={"off":"none","low":"low","high":"high","xhigh":"high"}[level]
-        if connection["kind"]=="llama" and mode!="openai":outgoing["temperature"]=body["temperature"]
+        # Local servers always get it: without it some run at 0, where small models get stuck repeating themselves.
+        # Cloud APIs don't, as their reasoning models can reject it.
+        if connection["kind"]=="llama" or via_share(connection) or _own_network(connection["base_url"]):outgoing["temperature"]=body["temperature"]
         if body.get("tools"):outgoing["tools"]=body["tools"]
         if connection.get("keep_loaded"):
             # LM Studio ttl / Ollama keep_alive.
