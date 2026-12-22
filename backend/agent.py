@@ -162,6 +162,9 @@ AGENTS_ASKED = re.compile(r"\b(?:use|using|with|run|start|spin up|launch|deploy|
                           r"(\d{1,2}|two|three|four|five|six|seven|eight)\s+(?:sub-?)?(?:agents?|helpers?|workers?)\b", re.I)
 
 
+EARLIER_RUN = re.compile(r"<earlier_run\b.*?</earlier_run>", re.S)
+
+
 def helpers_requested(history: list) -> int | None:
     """How many agents the newest user message asks for ("use 3 agents"), if any."""
     for m in reversed(history):
@@ -169,7 +172,7 @@ def helpers_requested(history: list) -> int | None:
             continue
         content = m.get("content")
         text = content if isinstance(content, str) else " ".join(p.get("text", "") for p in content or [] if p.get("type") == "text")
-        found = AGENTS_ASKED.search(text or "")
+        found = AGENTS_ASKED.search(EARLIER_RUN.sub("", text or ""))
         if not found:
             return None
         word = found.group(1).lower()

@@ -164,6 +164,7 @@ def init():
         for name, definition in {
             "kind": "TEXT", "spec": "TEXT", "enabled": "INTEGER", "next_run": "REAL", "last_run": "REAL",
             "parent_id": "INTEGER REFERENCES tasks(id) ON DELETE SET NULL",
+            "quiet": "INTEGER NOT NULL DEFAULT 0", "summary": "TEXT",
         }.items():
             if name not in task_columns:
                 c.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")

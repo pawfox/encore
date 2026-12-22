@@ -2073,7 +2073,7 @@ function recurringCard(t) {
   return `<div class="card" data-id="${t.id}"><div class="row">
     <button class="switch ${t.enabled ? "on" : ""}" data-a="toggle" title="${t.enabled ? "Pause" : "Resume"}"></button>
     <div class="grow"><div class="ttl">${esc(t.title)}</div>
-      <div class="meta">${esc(describeSchedule(t))}${t.enabled && t.next_run ? ` · next ${fmtTime(t.next_run)}` : t.enabled ? "" : " · paused"}${t.last_run ? ` · last run ${ago(t.last_run)}` : ""}</div></div>
+      <div class="meta">${esc(describeSchedule(t))}${t.enabled && t.next_run ? ` · next ${fmtTime(t.next_run)}` : t.enabled ? "" : " · paused"}${t.last_run ? ` · last run ${ago(t.last_run)}` : ""}${t.options?.notify === "changes" ? " · notifies when something's new" : t.options?.notify === "never" ? " · never notifies" : ""}</div></div>
     <button class="icon-btn" data-a="run" title="Run now">${icon("play")}</button>
     <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
     <button class="icon-btn" data-a="del" title="Delete">${icon("trash")}</button>
@@ -2085,8 +2085,8 @@ function runCard(t) {
     ${!t.seen && (t.status === "done" || t.status === "error") ? '<span class="newdot" title="New"></span>' : ""}
     <div class="grow"><div class="ttl">${esc(t.title)}</div>
       <div class="meta">${t.status === "running" ? `running for ${dur(t.started)}${t.progress ? ` · ${t.progress} step${t.progress > 1 ? "s" : ""}` : ""}` :
-        t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}`}</div></div>
-    ${t.waiting ? `<span class="st waiting">Needs approval</span>` : stPill(t.status)}</div></div>`;
+        t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}${t.status === "done" && t.summary ? ` · ${esc(t.summary)}` : ""}`}</div></div>
+    ${t.waiting ? `<span class="st waiting">Needs approval</span>` : t.status === "done" && t.quiet ? `<span class="st">Nothing new</span>` : stPill(t.status)}</div></div>`;
 }
 
 // The full NewTask body for an existing recurring task, so a pause/resume or edit resends everything.
@@ -2094,7 +2094,8 @@ function taskBody(t, overrides = {}) {
   const o = t.options || {};
   return { title: t.title, prompt: t.prompt, kind: t.kind, spec: t.spec || {},
     web: o.web ?? true, think: o.think ?? false, reasoning_level: o.reasoning_level ?? null, mcp: o.mcp ?? true,
-    connection_id: o.connection_id ?? null, model: o.model ?? null, enabled: !!t.enabled, ...overrides };
+    connection_id: o.connection_id ?? null, model: o.model ?? null, remember: !!o.remember, notify: o.notify || "always",
+    enabled: !!t.enabled, ...overrides };
 }
 
 async function showTask(id) {
@@ -2114,7 +2115,8 @@ async function showTask(id) {
     const active = t.status === "running" || t.status === "queued";
     $("tkStatus").innerHTML = stPill(t.status);
     $("tkTitle").textContent = t.title;
-    $("tkMeta").textContent = `Started ${fmtTime(t.created)}` + (t.started ? ` · ${active ? "running for" : "took"} ${dur(t.started, t.finished)}` : "");
+    $("tkMeta").textContent = `Started ${fmtTime(t.created)}` + (t.started ? ` · ${active ? "running for" : "took"} ${dur(t.started, t.finished)}` : "")
+      + (t.status !== "done" ? "" : (t.quiet ? " · Nothing new, so you weren't notified" : "") + (t.summary ? ` · ${t.summary}` : ""));
     const bar = $("tkBar");
     if (bar.dataset.st !== t.status) {
       bar.dataset.st = t.status;
@@ -2214,6 +2216,7 @@ function renderSchedForm() {
   if (!S.schedEditing) { el.innerHTML = ""; return; }
   const ex = S.schedEditing === "new" ? null : (S.tasks || []).find(t => t.id === S.schedEditing && t.kind);
   const o = { ...defaultComposerOptions(), ...(ex?.options || {}) };
+  o.remember = !!o.remember; o.notify ||= "always";
   const kind = ex?.kind || "daily", sp = ex?.spec || {};
   const days = new Set(sp.days || [0, 1, 2, 3, 4]);
   const pad = n => String(n).padStart(2, "0"), t = zonedParts(new Date(Date.now() + 864e5));
@@ -2232,6 +2235,11 @@ function renderSchedForm() {
         <select class="field" id="sfIvUnit"><option value="1">minutes</option><option value="60">hours</option><option value="1440">days</option></select></div></div>
     </div>
     <div id="sfDaysBox"><label>Days</label><div class="days" id="sfDays">${DAYS.map((d, i) => `<button type="button" data-d="${i}" class="${days.has(i) ? "on" : ""}">${d}</button>`).join("")}</div></div>
+    <div id="sfRunsBox"><div class="inline">
+      <div><label for="sfNotify">Notify me</label><select class="field" id="sfNotify">
+        <option value="always">After every run</option><option value="changes">Only when something's new</option><option value="never">Never</option></select></div>
+      <div><button type="button" class="toggle ${o.remember ? "on" : ""}" id="sfRemember" aria-pressed="${o.remember}">${icon("clock")}Compare with the last run</button></div>
+    </div><div class="meta" id="sfRunsHint" style="margin-top:6px"></div></div>
     <div class="comp-row">${optionToggles(o)}
       <span style="margin-left:auto;display:flex;gap:8px"><button class="btn ghost sm" id="sfCancel">Cancel</button><button class="btn sm" id="sfSave">${ex ? "Save" : "Create schedule"}</button></span></div>
     <div class="err" id="sfErr"></div></div></div>`;
@@ -2240,8 +2248,18 @@ function renderSchedForm() {
   const sync = () => {
     const k = $("sfKind").value;
     $("sfTimeBox").hidden = !(k === "daily" || k === "weekly"); $("sfAtBox").hidden = k !== "once";
-    $("sfIvBox").hidden = k !== "interval"; $("sfDaysBox").hidden = k !== "weekly";
+    $("sfIvBox").hidden = k !== "interval"; $("sfDaysBox").hidden = k !== "weekly"; $("sfRunsBox").hidden = k === "once";
   };
+  const syncRuns = () => {
+    $("sfNotify").value = o.notify;
+    $("sfRemember").classList.toggle("on", o.remember); $("sfRemember").setAttribute("aria-pressed", String(o.remember));
+    $("sfRunsHint").textContent = (o.remember ? "Each run sees the last result and starts with what's new. " : "Each run starts fresh. ") +
+      (o.notify === "changes" ? "The model decides what counts as new. Failed runs still notify you." :
+        o.notify === "never" ? "You won't hear about failed runs either, only actions that need your approval." : "");
+  };
+  $("sfNotify").onchange = () => { o.notify = $("sfNotify").value; if (o.notify === "changes") o.remember = true; syncRuns(); };
+  $("sfRemember").onclick = () => { o.remember = !o.remember; syncRuns(); };
+  syncRuns();
   $("sfKind").onchange = sync; sync();
   $("sfDays").querySelectorAll("button").forEach(b => b.onclick = () => {
     const d = +b.dataset.d; days.has(d) ? days.delete(d) : days.add(d); b.classList.toggle("on", days.has(d));
@@ -2252,6 +2270,7 @@ function renderSchedForm() {
     const spec = k === "once" ? { at: $("sfAt").value } : k === "interval" ? { minutes: Math.round(+$("sfIv").value * +$("sfIvUnit").value) }
       : k === "daily" ? { time: $("sfTime").value } : { time: $("sfTime").value, days: [...days].sort() };
     const body = { title: $("sfName").value.trim(), prompt: $("sfPrompt").value.trim(), kind: k, spec, ...o, enabled: ex ? !!ex.enabled : true };
+    if (k === "once") Object.assign(body, { remember: false, notify: "always" });
     if (!body.title) body.title = body.prompt.slice(0, 40);
     try {
       if (ex) await api(`/api/tasks/${ex.id}`, { method: "PUT", body }); else await api("/api/tasks", { body });

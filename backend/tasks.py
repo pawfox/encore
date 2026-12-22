@@ -4,7 +4,7 @@ import json
 import time
 from datetime import datetime, timedelta
 
-from . import agent, approvals, clock, db, limits, memory, notifications, providers
+from . import agent, approvals, clock, db, limits, memory, notifications, providers, runs
 from .model_manager import manager as model_manager
 
 live: dict[int, dict] = {}          # task id -> in-progress message
@@ -62,8 +62,10 @@ async def _run(tid: int):
     t = db.one("SELECT * FROM tasks WHERE id=?", tid)
     if not t or t["status"] != "queued":
         return
-    opts = {"web": True, "think": False, "mcp": True, **t["options"]}
+    opts = {"web": True, "think": False, "mcp": True, "remember": False, "notify": "always", **t["options"]}
     settings = user_settings(t["user_id"])
+    prompt, judged = runs.prepare(t, opts, settings)
+    never = bool(t.get("parent_id")) and opts["notify"] == "never"
     db.update("tasks", tid, status="running", started=time.time())
     tool_budget = limits.get()["task"]
     history = [
@@ -71,7 +73,7 @@ async def _run(tid: int):
                                                            task_mode=True, budget=tool_budget,
                                                            memories=memories_for(t["user_id"], settings),
                                                            use_browser=agent.browser_offered(opts["web"], t["user_id"], "task"))},
-        {"role": "user", "content": t["prompt"]},
+        {"role": "user", "content": prompt},
     ]
     msg = live[tid] = {"role": "assistant", "content": "", "reasoning": "", "steps": []}
     last_save = 0.0
@@ -109,17 +111,22 @@ async def _run(tid: int):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
                                           user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve)
-        db.update("tasks", tid, status="done", finished=time.time(), result=final["content"],
-                  reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"), seen=0)
+        result, news, summary = runs.verdict(final["content"]) if judged else (final["content"], None, "")
+        quiet = news is False and not unanswered
+        db.update("tasks", tid, status="done", finished=time.time(), result=result or summary,
+                  reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"),
+                  seen=int(quiet or never), quiet=int(quiet), summary=summary or None)
     except asyncio.CancelledError:
         db.update("tasks", tid, status="cancelled", finished=time.time(), result=msg["content"] or None,
                   steps=msg["steps"])
     except Exception as e:  # noqa: BLE001
         db.update("tasks", tid, status="error", finished=time.time(), error=str(e)[:1000],
-                  result=msg["content"] or None, steps=msg["steps"], seen=0)
-        await notifications.task_finished(t, settings, failed=True, result=str(e))
+                  result=msg["content"] or None, steps=msg["steps"], seen=int(never))
+        if not never:
+            await notifications.task_finished(t, settings, failed=True, result=str(e))
     else:
-        await notifications.task_finished(t, settings, result=final["content"])
+        if not quiet and not never:
+            await notifications.task_finished(t, settings, result="\n\n".join(x for x in (summary, result) if x))
     finally:
         live.pop(tid, None)
 

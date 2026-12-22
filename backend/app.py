@@ -1217,6 +1217,14 @@ class NewTask(BaseModel):
     kind: str | None = None      # None = one-off run; set = a recurring task (a schedule)
     spec: dict = {}              # schedule spec, required when kind is set
     enabled: bool = True
+    remember: bool = False
+    notify: Literal["always", "changes", "never"] = "always"
+
+
+def _task_options(t: NewTask, connection) -> dict:
+    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
+            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    return {**opts, "remember": t.remember, "notify": t.notify} if t.kind else opts
 
 
 def _task(tid: int, u):
@@ -1242,8 +1250,7 @@ def list_tasks(u=Depends(current_user)):
 def new_task(t: NewTask, u=Depends(current_user)):
     try:connection = providers.get(t.connection_id,u["id"],t.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
-            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    opts = _task_options(t, connection)
     if t.kind:
         tz = clock.zone(tasks.user_settings(u["id"]))
         try:tasks.validate_schedule(t.kind, t.spec, tz)
@@ -1318,8 +1325,7 @@ def task_edit(tid: int, t: NewTask, u=Depends(current_user)):
     tz = clock.zone(tasks.user_settings(u["id"]))
     try:tasks.validate_schedule(t.kind, t.spec, tz)
     except (ValueError, KeyError, TypeError) as e:raise HTTPException(400, f"Invalid schedule: {e}")
-    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
-            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    opts = _task_options(t, connection)
     nxt = tasks.next_run(t.kind, t.spec, tz=tz) if t.enabled else None
     db.update("tasks", tid, title=(t.title or t.prompt).strip()[:80], prompt=t.prompt, options=opts,
               kind=t.kind, spec=t.spec, enabled=int(t.enabled), next_run=nxt)
