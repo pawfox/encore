@@ -111,7 +111,7 @@ async def _run(tid: int):
         async with providers.model_lease(connection,scheduled=t.get("parent_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
-                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve, backup=providers.backup_connection(t["user_id"], connection))
+                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve, backup=providers.backup_connection(t["user_id"], connection), must_finish=True)
         result, news, summary = runs.verdict(final["content"]) if judged else (final["content"], None, "")
         quiet = news is False and not unanswered
         db.update("tasks", tid, status="done", finished=time.time(), result=result or summary,

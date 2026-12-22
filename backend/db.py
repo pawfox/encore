@@ -138,6 +138,12 @@ def init():
         }.items():
             if name not in columns:
                 c.execute(f"ALTER TABLE chats ADD COLUMN {name} {definition}")
+        # What the automatic memory check has read. Chats from before it existed count as read.
+        if "memory_checked" not in columns:
+            c.execute("ALTER TABLE chats ADD COLUMN memory_checked REAL NOT NULL DEFAULT 0")
+            c.execute("ALTER TABLE chats ADD COLUMN memory_seen INTEGER NOT NULL DEFAULT 0")
+            c.execute("UPDATE chats SET memory_checked=updated, memory_seen="
+                      "CASE WHEN json_valid(messages) THEN json_array_length(messages) ELSE 0 END")
         columns = {row[1] for row in c.execute("PRAGMA table_info(model_connections)")}
         for name, definition in {
             "keep_loaded": "INTEGER NOT NULL DEFAULT 0",

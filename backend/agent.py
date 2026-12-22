@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from . import browser, clock, imagegen, memory, permissions, toolbox, webtools, usage, reminders, providers
+from . import browser, clock, cutoff, imagegen, memory, permissions, toolbox, webtools, usage, reminders, providers
 from .mcp_manager import manager as mcp
 
 LLAMA = "http://127.0.0.1:8081"
@@ -35,6 +35,13 @@ MEMORY_TOOLS = [
         "parameters": {"type": "object", "properties": {"fact": {"type": "string", "description": "e.g. 'Lives in Ashburn, Virginia'"}},
                        "required": ["fact"]}}},
     {"type": "function", "function": {
+        "name": "update_memory",
+        "description": "Rewrite a saved memory that changed or that you learned more about. The new text replaces the old.",
+        "parameters": {"type": "object", "properties": {
+            "id": {"type": "integer", "description": "The number in [brackets] in your memory list"},
+            "fact": {"type": "string", "description": "The full new fact, one short third-person sentence"}},
+                       "required": ["id", "fact"]}}},
+    {"type": "function", "function": {
         "name": "delete_memory",
         "description": "Delete a saved memory by its id (the number in [brackets] in your memory list).",
         "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}}},
@@ -50,7 +57,7 @@ REMINDER_TOOLS = [
     {"type": "function", "function": {"name": "cancel_reminder", "description": "Cancel one of the user's pending reminders by id.", "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}}},
 ]
 
-MEMORY_TOOL_NAMES = {"save_memory", "delete_memory"}
+MEMORY_TOOL_NAMES = {"save_memory", "update_memory", "delete_memory"}
 
 DELEGATE_TOOL = {"type": "function", "function": {
     "name": "delegate",
@@ -705,6 +712,18 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
         except ValueError as e:
             step["error"] = str(e)
             return f"Error: {e}"
+    if name == "update_memory":
+        step.update(type="memory", action="updated", content=str(args.get("fact") or args.get("content") or "").strip())
+        try:
+            fact = memory.update(user_id, int(args.get("id")), step["content"])
+        except (TypeError, ValueError) as e:
+            step["error"] = str(e)
+            return f"Error: {e}"
+        if fact is None:
+            step["error"] = "no such memory"
+            return "Error: no memory with that id."
+        step.update(id=int(args["id"]), content=fact)
+        return f"Updated memory [{step['id']}]."
     if name == "delete_memory":
         step.update(type="memory", action="deleted")
         try:
@@ -836,11 +855,12 @@ def thinking_options(think=False, reasoning_level=None):
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
                     helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False,
-                    extra_tools: dict | None = None, approve=None, backup: dict | None = None) -> dict:
+                    extra_tools: dict | None = None, approve=None, backup: dict | None = None, must_finish: bool = False) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
     extra_tools: {name: (spec, handler[, free])} the caller adds; `await handler(args, step)` returns the result text.
     A free tool doesn't count against the budget and stays on offer once the budget is used up.
+    must_finish: for background jobs. A reply that got stuck or was cut off is retried, then raises RuntimeError.
 
     warm: build the first request exactly as a reply would, but only have the server read it (see warm_cache), so
     the reply to the message the user is typing starts from a processed prompt. Returns warm_cache's result.
@@ -880,7 +900,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     free_tools = {n for n, v in extra_tools.items() if len(v) > 2 and v[2]}
     plan_calls, browser_calls = 0, 0
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
-    calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
+    calls_used, tokens, gen_s, think_start, cutoffs = 0, 0, 0.0, None, 0
     started, sent = time.perf_counter(), time.time()
     limit, context, exact = None, None, None
 
@@ -914,7 +934,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             messages = with_clock(history, settings, sent)
             if asked and "delegate" in allowed_tool_names:
                 messages = _ask_for_helpers(messages, asked)
-            body = {"messages": messages, "stream": True, "temperature": settings.get("temp", 0.7),
+            body = {"messages": messages, "stream": True, "temperature": max(settings.get("temp", 0.7), cutoff.RETRY_TEMPERATURE) if cutoffs else settings.get("temp", 0.7),
                     "stream_options": {"include_usage": True}, "top_p": 0.8, "top_k": 20, "chat_template_kwargs": thinking_options(think, reasoning_level)}
             if usage_kind == "incognito":
                 body["cache_prompt"] = False
@@ -932,13 +952,15 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             # Each part's exact size, counted by the server beside the request (no inference, a few ms each).
             split_task = asyncio.create_task(safe_parts(client, connection, body))
             round_text, calls, finish = "", {}, None
+            watch = cutoff.Watch()
+            stream = providers.stream(client, connection, body, LLAMA, affinity=affinity, report_endpoint=is_helper)
             t0 = time.perf_counter()
             native_content = None
             streamed = False
             round_usage = None
             thought = len(msg["reasoning"])
             try:
-                async for payload in providers.stream(client, connection, body, LLAMA, affinity=affinity, report_endpoint=is_helper):
+                async for payload in stream:
                     if "_endpoint" in payload:
                         await emit("endpoint", payload["_endpoint"]["name"])
                         continue
@@ -977,6 +999,9 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         c["function"]["name"] += fn.get("name") or ""
                         c["function"]["arguments"] += fn.get("arguments") or ""
                         tokens += 1
+                    if watch.feed(d):
+                        await stream.aclose()       # hangs up, so the server stops writing too
+                        break
             except (RuntimeError, httpx.TransportError) as exc:
                 # Prompt too long for the loaded context: retry with fewer tools.
                 overflow = not streamed and CONTEXT_OVERFLOW.search(str(exc))
@@ -1001,9 +1026,34 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact, split=await split_task)
             await emit("context", context)
 
-            if not calls or finish == "length":
+            if watch.stuck:
+                msg["reasoning"] = cutoff.trim(msg["reasoning"])
+                kept = cutoff.trim(round_text)
+                if kept != round_text:
+                    msg["content"] = msg["content"][: len(msg["content"]) - len(round_text)] + kept
+                    round_text = kept
+                    await emit("content_set", msg["content"])
+            if must_finish and (watch.stuck or finish == "length"):
+                # Nobody is watching this job: a reply that never ended must not pass for a finished one.
+                if cutoffs >= cutoff.MAX_RETRIES and not backup:
+                    raise RuntimeError(cutoff.failure(watch.stuck))
+                switch = cutoffs >= cutoff.MAX_RETRIES
+                cutoffs = 0 if switch else cutoffs + 1
+                if round_text:
+                    msg["content"] = msg["content"][: len(msg["content"]) - len(round_text)]
+                    await emit("content_set", msg["content"])
+                cutoff.retry(history, watch.stuck)
+                if switch:
+                    await use_backup(cutoff.reason(watch.stuck))
+                else:
+                    await _note(msg, emit, cutoff.notice(watch.stuck), shown_notices)
+                continue
+            if watch.stuck:
+                await _note(msg, emit, "The model got stuck repeating itself, so encore stopped it.", shown_notices)
+            if not calls or watch.stuck or finish == "length":
                 break
 
+            cutoffs = 0
             # Tool calls: hide any preamble text, run them, loop.
             if round_text:
                 msg["content"] = msg["content"][: len(msg["content"]) - len(round_text)]

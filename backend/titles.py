@@ -127,16 +127,18 @@ async def tick(now=None, remote_only=False):
 
 async def worker():
     from .model_manager import manager, ModelUnavailable
-    from . import recommendations, tasks
+    from . import memory_review, recommendations, tasks
     while True:
         if not active and not tasks.live:
             try:
                 if manager.desired_loaded and manager.state == "ready":
                     async with manager.lease():
                         await tick()
+                        await memory_review.tick()
                         await recommendations.tick()
                 else:
                     await tick(remote_only=True)
+                    await memory_review.tick(remote_only=True)
                     await recommendations.tick(remote_only=True)
             except ModelUnavailable:
                 pass

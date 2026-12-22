@@ -14,7 +14,7 @@ import time
 
 import httpx
 
-from . import agent, audit, browser, clock, db, devices, imagegen, limits, notifications, permissions, previews, providers, tasks, toolbox, usage
+from . import agent, audit, browser, clock, cutoff, db, devices, imagegen, limits, notifications, permissions, previews, providers, tasks, toolbox, usage
 from .mcp_manager import manager as mcp
 
 MODES = ("read_only", "ask", "edits", "auto")
@@ -755,6 +755,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     started = time.perf_counter()
     repeats, commands = {}, set()
     looping, repeated, restarts, sent = False, False, 0, time.time()
+    cutoffs = 0
     backup = providers.backup_connection(s["user_id"], connection)
     show_images, unseen = True, False
 
@@ -801,8 +802,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             streamed = False
             round_usage = None
             t0 = time.perf_counter()
+            watch, stream = cutoff.Watch(), providers.stream(client, connection, body, agent.LLAMA, affinity=f"code:{s['id']}")
             try:
-                async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=f"code:{s['id']}"):
+                async for payload in stream:
                     streamed = True
                     if unseen:
                         unseen = False
@@ -843,6 +845,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         c["function"]["arguments"] += fn.get("arguments") or ""
                         tokens += 1
                     _maybe_save(run)
+                    if watch.feed(d):
+                        await stream.aclose()       # hangs up, so the server stops writing too
+                        break
             except (RuntimeError, httpx.TransportError) as exc:
                 overflow = agent.CONTEXT_OVERFLOW.search(str(exc))
                 quiet = not (round_text or round_thinking or calls)
@@ -870,25 +875,43 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             overflow_retries = 0
             if text_p is not None:
                 part = msg["parts"][text_p]
-                part["text"] = _clean_text(part["text"])
+                part["text"] = _clean_text(cutoff.trim(part["text"]) if watch.stuck else part["text"])
+            if think_p is not None and watch.stuck:
+                msg["parts"][think_p]["text"] = cutoff.trim(msg["parts"][think_p]["text"])
             context = agent.context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact,
                                               split=await split_task if split_task else None)
             if not calls:
                 context = agent.with_reply(context, round_text)
             msg["context"] = context
             _emit(s["id"], {"t": "context", "i": idx, "v": context})
-            if not calls or finish == "length":
-                if calls:
-                    msg["parts"].append({"type": "notice", "text": "The model hit its output limit in the middle of a tool call."})
+            cut = watch.stuck or finish == "length"
+            if cut and cutoffs < cutoff.MAX_RETRIES:
+                cutoffs += 1
+                repeated = True     # more room at the next try
+                cutoff.retry(s["history"], watch.stuck)
+                _part(run, idx, {"type": "notice", "text": cutoff.notice(watch.stuck)})
+                _maybe_save(run, force=True)
+                continue
+            if cut and backup:
+                cutoffs, repeated = 0, False
+                cutoff.retry(s["history"], watch.stuck)
+                use_backup(cutoff.reason(watch.stuck))
+                continue
+            if cut:
+                round_text = cutoff.trim(round_text)
+            if not calls or cut:
                 # The reply goes into the history too: without it the next request (say "continue") looks to
                 # the model like this one never finished, so it starts the same checks over and loops.
                 reply = _clean_text(round_text)
                 if reply or native:
-                    s["history"].append({"role": "assistant", "content": reply, **({"_anthropic_content": native} if native else {})})
+                    s["history"].append({"role": "assistant", "content": reply, **({"_anthropic_content": native} if native and not cut else {})})
                 if run.inbox:
-                    restarts, repeated = 0, False
+                    restarts, repeated, cutoffs = 0, False, 0
                     continue
+                if cut:
+                    raise RuntimeError(cutoff.failure(watch.stuck))
                 break
+            cutoffs = 0
             call_list = [calls[k] for k in sorted(calls)]
             for i, c in enumerate(call_list):
                 c["id"] = c["id"] or f"call_{secrets.token_hex(6)}_{i}"
@@ -1266,18 +1289,19 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
         affinity = f"code:{s['id']}:{step['id']}"
         report = ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
-            shrink, retries = 1, 0
+            shrink, retries, cutoffs = 1, 0, 0
             while True:
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
                 body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"]), sent), "stream": True,
-                        "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
+                        "temperature": cutoff.RETRY_TEMPERATURE if cutoffs else 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                         "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
                 if step["calls"] < HELPER_TOOL_BUDGET:
                     body["tools"] = tools
                 calls, finish_reason, native, text = {}, None, None, ""
+                watch, stream = cutoff.Watch(), providers.stream(client, connection, body, agent.LLAMA, affinity=affinity, report_endpoint=True)
                 try:
-                    async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=affinity, report_endpoint=True):
+                    async for payload in stream:
                         if "_endpoint" in payload:
                             step["endpoint"] = payload["_endpoint"]["name"]
                             _update(run, idx, p)
@@ -1298,6 +1322,9 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                             fn = tc.get("function") or {}
                             c["function"]["name"] += fn.get("name") or ""
                             c["function"]["arguments"] += fn.get("arguments") or ""
+                        if watch.feed(d):
+                            await stream.aclose()
+                            break
                 except (RuntimeError, httpx.TransportError) as exc:
                     overflow = isinstance(exc, RuntimeError) and agent.CONTEXT_OVERFLOW.search(str(exc))
                     if retries < 3 and not text and not calls and overflow:
@@ -1318,9 +1345,15 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                         continue
                     raise
                 text = agent.TOOL_CALL_TEXT.sub("", agent.BOX_MARKERS.sub("", text))
-                if not calls or finish_reason == "length":
-                    report = text
+                cut = watch.stuck or finish_reason == "length"
+                if cut and cutoffs < cutoff.MAX_RETRIES:
+                    cutoffs += 1
+                    cutoff.retry(history, watch.stuck)
+                    continue
+                if not calls or cut:
+                    report = cutoff.trim(text) + "\n\n[This report was cut off before the helper finished.]" if cut else text
                     break
+                cutoffs = 0
                 call_list = [calls[k] for k in sorted(calls)]
                 for i, c in enumerate(call_list):
                     c["id"] = c["id"] or f"call_{secrets.token_hex(6)}_{i}"

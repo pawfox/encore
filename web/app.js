@@ -2006,7 +2006,7 @@ async function showUsage() {
       const activeDays = days.filter(d => d.input + d.output > 0).length;
       const peak = hours.indexOf(Math.max(...hours));
       const activity = Object.entries(kinds).sort((a,b) => b[1].input+b[1].output-a[1].input-a[1].output);
-      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code" };
+      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", memory:"Memories", incognito:"Incognito", code:"Code" };
       const perModel = Object.entries(models).sort((a,b) => (!a[0]) - (!b[0]) || b[1].input+b[1].output-a[1].input-a[1].output);
       const modelLabel = id => id ? id.split("/").pop() : "Not recorded";
       const modelRows = perModel.map(([id,n]) => {
@@ -2754,7 +2754,7 @@ async function memoryTab(p) {
       <div class="sub" style="margin:0">Save facts and preferences across conversations.</div></div>
       <button class="switch ${on ? "on" : ""}" id="memSwitch" title="${on ? "Turn memory off" : "Turn memory on"}"></button></div>
       <div class="line" style="margin-top:10px"><div><span class="lbl">Save automatically</span>
-      <div class="sub" style="margin:0">Let the model add useful things it notices on its own, without being asked.</div></div>
+      <div class="sub" style="margin:0">Add and update useful facts from your chats without being asked. ${S.settings.system_tasks === false ? "Turn on System tasks in General to also check each chat after you finish." : "Each chat is checked a few minutes after your last message."}</div></div>
       <button class="switch ${auto && on ? "on" : ""}" id="memAutoSwitch" title="${auto ? "Turn automatic saving off" : "Turn automatic saving on"}" ${on ? "" : "disabled"}></button></div></div>
     <div class="sec"><div class="row" style="gap:8px"><input class="field" id="memNew" placeholder="Add a memory, e.g. Lives in Ashburn, Virginia" maxlength="500">
       <button class="btn sm" id="memAdd">Add</button></div><div class="err" id="memErr"></div>
@@ -2859,8 +2859,8 @@ function generalTab(p) {
       <div class="seg" id="themeSeg">${["system", "dark", "light"].map(v => `<button data-v="${v}" class="${prefs.theme === v ? "on" : ""}">${v[0].toUpperCase() + v.slice(1)}</button>`).join("")}</div></div></div>
     <div class="sec"><label for="displayNamePref">Display name</label><input class="field" id="displayNamePref" maxlength="64" placeholder="${esc(S.user.username)}" value="${esc(S.settings.display_name || "")}" autocomplete="nickname"></div>
     <div class="sec"><div class="line"><label for="defaultModelPref">Default model</label><select class="field preference-select form-model-select" id="defaultModelPref">${modelSelectOptions({ connection_id: S.settings.default_connection_id, model: S.settings.default_model })}</select></div></div>
-    <div class="sec"><div class="line"><div><span class="lbl" id="systemTasksPrefLabel">System tasks</span><div class="sub" style="margin:0">Let a model write chat titles and suggestions in the background. When off, chats are named after your first message.</div></div><button class="switch ${S.settings.system_tasks !== false ? "on" : ""}" id="systemTasksPref" role="switch" aria-checked="${S.settings.system_tasks !== false}" aria-labelledby="systemTasksPrefLabel"></button></div></div>
-    <div class="sec" id="systemModelSec" ${S.settings.system_tasks === false ? "hidden" : ""}><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles and suggestions</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
+    <div class="sec"><div class="line"><div><span class="lbl" id="systemTasksPrefLabel">System tasks</span><div class="sub" style="margin:0">Let a model write chat titles and suggestions, and save memories, in the background. When off, chats are named after your first message.</div></div><button class="switch ${S.settings.system_tasks !== false ? "on" : ""}" id="systemTasksPref" role="switch" aria-checked="${S.settings.system_tasks !== false}" aria-labelledby="systemTasksPrefLabel"></button></div></div>
+    <div class="sec" id="systemModelSec" ${S.settings.system_tasks === false ? "hidden" : ""}><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles, suggestions and automatic memories</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
     <div class="sec"><div class="line"><div><label for="helperModelPref">Helper model</label><div class="sub" style="margin:0">Runs the helpers coding agents start to read and search. Falls back to the session's model when it can't be reached.</div></div><select class="field preference-select form-model-select" id="helperModelPref"></select></div></div>
     <div class="sec"><div class="line"><div><label for="backupModelPref">Backup model</label><div class="sub" style="margin:0">Takes over in chats, tasks and coding sessions when your model can't be reached or fails before it starts replying. If you pick a cloud model, those conversations are sent to it. Not used in incognito.</div></div><select class="field preference-select form-model-select" id="backupModelPref"></select></div></div>
     <div class="sec"><div class="line"><label for="defaultReasoningPref">Default reasoning</label><select class="field preference-select" id="defaultReasoningPref">${REASONING_LEVELS.map((level,i) => `<option value="${level}" ${level === (S.settings.default_reasoning || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></div></div>
