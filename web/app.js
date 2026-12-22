@@ -51,7 +51,7 @@ let confirmationQueue = Promise.resolve();
 function confirmAction(message) {
   const show = () => new Promise(resolve => {
     const dialog = $("confirmDialog");
-    const verb = message.startsWith("Cancel") ? "Cancel reminder" : message.startsWith("Forget") ? "Forget" : message.startsWith("Remove") ? "Remove" : message.startsWith("Restore") ? "Restore" : message.startsWith("Turn off") ? "Turn off" : "Delete";
+    const verb = message.startsWith("Cancel") ? "Cancel reminder" : message.startsWith("Forget") ? "Forget" : message.startsWith("Remove") ? "Remove" : message.startsWith("Restore") ? "Restore" : message.startsWith("Log out") ? "Log out" : message.startsWith("Turn off") ? "Turn off" : "Delete";
     $("confirmTitle").textContent = `${verb} confirmation`;
     $("confirmMessage").textContent = message;
     $("confirmAccept").textContent = verb;
@@ -400,6 +400,12 @@ function renderMarkdownInto(el, src, live) {
   el._blocks = blocks;
 }
 
+function canPreview(code, lang) {
+  lang = (lang || "").toLowerCase();
+  if (["html", "htm", "svg"].includes(lang)) return !!code.trim();
+  return ["", "xml"].includes(lang) && /^\s*(<\?xml[^>]*\?>\s*)?(<!doctype (html|svg)|<html[\s>]|<svg[\s>])/i.test(code);
+}
+
 function markdownBlocks(src) {
   const lines = String(src || "").replace(/\r/g, "").split("\n");
   const out = []; let i = 0;
@@ -409,8 +415,9 @@ function markdownBlocks(src) {
     if (fence) {
       const lang = fence[2]; const buf = []; i++;
       while (i < lines.length && !lines[i].trim().startsWith(fence[1])) buf.push(lines[i++]);
+      const preview = i < lines.length && canPreview(buf.join("\n"), lang) ? `<button onclick="previewCode(this)">${icon("play")}Preview</button>` : "";
       i++;
-      out.push(`<pre><div class="bar"><span>${esc(lang || "code")}</span><button onclick="copyCode(this)">${icon("copy")}Copy</button></div><code>${highlight(buf.join("\n"), lang)}</code></pre>`);
+      out.push(`<pre><div class="bar"><span>${esc(lang || "code")}</span><span class="acts">${preview}<button onclick="copyCode(this)">${icon("copy")}Copy</button></span></div><code>${highlight(buf.join("\n"), lang)}</code></pre>`);
       continue;
     }
     const h = line.match(/^(#{1,6})\s+(.*)/);
@@ -436,6 +443,7 @@ function markdownBlocks(src) {
   return out;
 }
 function flash(btn, label) { const old = btn.innerHTML; btn.innerHTML = icon("check") + (label || ""); setTimeout(() => btn.innerHTML = old, 1300); }
+window.previewCode = (btn) => showPreview(btn.closest("pre").querySelector("code").textContent);
 window.copyCode = (btn) => copyCommand(btn, btn.closest("pre").querySelector("code").innerText, "Copied");
 
 // ---------------------------------------------------------------- small helpers
@@ -548,6 +556,7 @@ async function route() {
   if (!S.user) return;
   if (S.controller) S.controller.abort();
   closeCodeStream();
+  closePreview();
   const h = location.hash.slice(1);
   let m;
   S.editingIndex = -1;
@@ -3129,11 +3138,34 @@ async function twoFactorSection() {
       $("tfCancel").onclick = twoFactorSection;
       $("tfForm").onsubmit = e => {
         e.preventDefault();
-        run($("tfOn"), async () => showCodes((await api("/api/auth/2fa/enable", { body: { code: $("tfCode").value } })).codes, "Two-factor login is on, and your other devices were logged out."));
+        run($("tfOn"), async () => {
+          showCodes((await api("/api/auth/2fa/enable", { body: { code: $("tfCode").value } })).codes, "Two-factor login is on, and your other devices were logged out.");
+          sessionsSection();
+        });
       };
       $("tfCode").focus();
     });
   };
+}
+
+function deviceName(agent) {
+  const pick = pairs => pairs.find(([, test]) => test.test(agent))?.[0];
+  const browser = pick([["Edge", /Edg(e|A|iOS)?\//], ["Opera", /OPR\//], ["Samsung Internet", /SamsungBrowser/], ["Firefox", /Firefox\/|FxiOS/], ["Chrome", /Chrome\/|CriOS/], ["Safari", /Safari\//]]);
+  const system = pick([["iPhone", /iPhone/], ["iPad", /iPad/], ["Android", /Android/], ["Windows", /Windows/], ["Mac", /Macintosh/], ["ChromeOS", /CrOS/], ["Linux", /Linux/]]);
+  return browser && system ? `${browser} on ${system}` : browser || system || "Unknown device";
+}
+
+async function sessionsSection() {
+  const el = $("sessions"); if (!el) return;
+  let list;
+  try { list = await api("/api/auth/sessions"); } catch (e) { el.textContent = e.message; return; }
+  el.innerHTML = list.map(s => `<div class="conn row" style="padding:8px 12px"><div class="grow"><div>${esc(deviceName(s.agent))}</div>
+      <div class="meta">${s.current ? "This device" : `Last used ${ago(s.last_seen)}`}${s.ip ? ` · ${esc(s.ip)}` : ""} · logged in ${fmtTime(s.created)}</div></div>
+      ${s.current ? "" : `<button class="btn ghost sm" data-end="${esc(s.id)}">Log out</button>`}</div>`).join("") +
+    (list.length > 2 ? `<button class="btn ghost sm" id="endOthers">Log out all other devices</button>` : "");
+  const end = async path => { try { await api(path, { method: "DELETE" }); } catch (e) { toast(e.message); } sessionsSection(); };
+  el.querySelectorAll("[data-end]").forEach(b => b.onclick = () => { b.disabled = true; end(`/api/auth/sessions/${b.dataset.end}`); });
+  if ($("endOthers")) $("endOthers").onclick = async () => { if (await confirmAction("Log out all other devices? They'll need your password to get back in.")) end("/api/auth/sessions"); };
 }
 
 const fileSize = n => n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : n < 1e9 ? `${(n / 1e6).toFixed(1)} MB` : `${(n / 1e9).toFixed(2)} GB`;
@@ -3204,6 +3236,7 @@ async function accountTab(p) {
       <input class="field" type="password" id="pwNew2" placeholder="Confirm new password" autocomplete="new-password">
       <div><button class="btn sm" id="pwSave">Update password</button></div><div class="err" id="pwErr"></div></div></div>
     <div class="sec"><span class="lbl">Two-factor login</span><div id="twoFactor"><span class="spin"></span></div></div>
+    <div class="sec"><span class="lbl">Where you're logged in</span><div id="sessions"><span class="spin"></span></div></div>
     <div class="sec"><span class="lbl">Recent activity</span><div class="sub">Sign-ins, device pairing, app approvals and GPU-sharing decisions.</div><div id="auditList" class="audit-list"><span class="spin"></span></div></div>
     ${admin ? `<div class="sec"><span class="lbl">Users</span><div class="sub">Chats are private; connectors are shared.</div>
       <div id="userList"></div>
@@ -3231,10 +3264,11 @@ async function accountTab(p) {
     if ($("pwNew").value !== $("pwNew2").value) { $("pwErr").textContent = "New passwords don't match"; return; }
     try {
       await api("/api/auth/password", { body: { old: $("pwOld").value, new: $("pwNew").value } });
-      $("pwErr").textContent = ""; ["pwOld", "pwNew", "pwNew2"].forEach(i => $(i).value = ""); toast("Password updated. Other devices were logged out.");
+      $("pwErr").textContent = ""; ["pwOld", "pwNew", "pwNew2"].forEach(i => $(i).value = ""); toast("Password updated. Other devices were logged out."); sessionsSection();
     } catch (e) { $("pwErr").textContent = e.message; }
   };
   twoFactorSection();
+  sessionsSection();
   api("/api/audit").then(events => {
     const el = $("auditList");
     el.innerHTML = events.length ? events.map(e => `<div class="audit-row"><span class="audit-action">${esc(e.action)}</span>${e.detail ? `<span class="audit-detail">${esc(e.detail)}</span>` : ""}<span class="audit-when">${new Date(e.created * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span></div>`).join("") : `<div class="sub">Nothing yet.</div>`;
@@ -4058,7 +4092,50 @@ function renderCodeStep(pe, st) {
 const BP = { es: null, vw: 1280, vh: 800, dismissed: false, chain: Promise.resolve(), pending: 0, lastMove: 0, wheel: null, touch: null, lastDown: null };
 const bpOpen = () => !$("browserPane").hidden;
 
+const PREVIEW_STORAGE = `<script>for (const name of ["localStorage", "sessionStorage"]) {
+  try { window[name]; } catch {
+    const data = new Map();
+    Object.defineProperty(window, name, { value: {
+      getItem: k => data.has(String(k)) ? data.get(String(k)) : null, setItem: (k, v) => { data.set(String(k), String(v)); },
+      removeItem: k => { data.delete(String(k)); }, clear: () => data.clear(), key: i => [...data.keys()][i] ?? null, get length() { return data.size; } } });
+  }
+}<\/script>`;
+const PV = { code: "", online: false };
+
+function previewDocument(code, online) {
+  const web = online ? " https:" : "";
+  const policy = `default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:${web}; style-src 'unsafe-inline' data:${web}; img-src data: blob:${web}; ` +
+    `font-src data:${web}; media-src data: blob:${web}; connect-src data: blob:${web}; worker-src blob:; frame-src 'none'; form-action 'none'; base-uri 'none'; webrtc 'block'`;
+  const svg = /^\s*(<\?xml[^>]*\?>\s*)?(<!doctype svg[^>]*>\s*)?<svg[\s>]/i.test(code);
+  return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}"><meta name="viewport" content="width=device-width,initial-scale=1">${PREVIEW_STORAGE}` +
+    (svg ? `<style>body{margin:0;min-height:100vh;display:grid;place-items:center}svg{max-width:100%;max-height:100vh}</style><body>${code.slice(code.search(/<svg[\s>]/i))}` : code);
+}
+
+function runPreview() {
+  const frame = document.createElement("iframe");
+  frame.title = "Preview"; frame.setAttribute("sandbox", "allow-scripts allow-forms"); frame.referrerPolicy = "no-referrer";
+  frame.srcdoc = previewDocument(PV.code, PV.online);
+  $("pvView").replaceChildren(frame);
+  $("pvNet").hidden = PV.online || !/(?:src|href)\s*=\s*["']?(?:https:)?\/\/|(?:url\(|from|import|fetch)\s*\(?\s*["'`]?https:\/\//i.test(PV.code.replace(/<a\s[^>]*>/gi, ""));
+}
+
+function showPreview(code) {
+  if (bpOpen()) { BP.dismissed = true; showBrowser(false); }
+  PV.code = code; PV.online = false;
+  $("previewPane").hidden = false;
+  if (innerWidth >= 800 && innerWidth < 1500) setSidebar(false);
+  runPreview();
+}
+
+function closePreview() {
+  $("previewPane").hidden = true; $("pvView").replaceChildren(); PV.code = "";
+}
+$("pvReload").onclick = runPreview;
+$("pvHide").onclick = closePreview;
+$("pvAllow").onclick = () => { PV.online = true; runPreview(); };
+
 function showBrowser(show = true) {
+  if (show) closePreview();
   $("browserPane").hidden = !show;
   $("browserBtn").setAttribute("aria-pressed", String(show));
   if (show && innerWidth >= 800 && innerWidth < 1500) setSidebar(false);     // make room for the chat beside it
@@ -4068,7 +4145,7 @@ function showBrowser(show = true) {
 
 // An agent started using the browser: show it, unless the user hid it (or the screen is too small to share).
 function autoOpenBrowser() {
-  if (!bpOpen() && !BP.dismissed && innerWidth >= 800) queueMicrotask(() => showBrowser(true));
+  if (!bpOpen() && $("previewPane").hidden && !BP.dismissed && innerWidth >= 800) queueMicrotask(() => showBrowser(true));
 }
 
 function connectBrowser() {

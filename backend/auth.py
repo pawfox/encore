@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import secrets
+import sqlite3
 import time
 from collections import defaultdict, deque
 
@@ -11,6 +12,7 @@ from . import db
 
 COOKIE = "qsession"
 SESSION_DAYS = 30
+SEEN_SECONDS = 300
 _N, _R, _P = 2 ** 14, 8, 1
 
 
@@ -36,11 +38,17 @@ def validate_new(username: str, password: str):
         raise HTTPException(400, "Password must be at least 8 characters")
 
 
-def create_session(user_id: int) -> str:
+def _client(request) -> tuple[str, str]:
+    agent = (getattr(request, "headers", None) or {}).get("user-agent") or ""
+    client = getattr(request, "client", None)
+    return agent[:300], client.host if client else ""
+
+
+def create_session(user_id: int, request: Request | None = None) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
-    db.run("INSERT INTO sessions(token,user_id,created,expires) VALUES(?,?,?,?)",
-           token, user_id, now, now + SESSION_DAYS * 86400)
+    db.run("INSERT INTO sessions(token,user_id,created,expires,agent,ip,last_seen) VALUES(?,?,?,?,?,?,?)",
+           token, user_id, now, now + SESSION_DAYS * 86400, *_client(request), now)
     db.run("DELETE FROM sessions WHERE expires < ?", now)
     return token
 
@@ -53,8 +61,38 @@ def user_from_request(request: Request):
     token = request.cookies.get(COOKIE)
     if not token:
         return None
-    return db.one("""SELECT u.id, u.username, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id
-                     WHERE s.token = ? AND s.expires > ?""", token, time.time())
+    now = time.time()
+    u = db.one("""SELECT u.id, u.username, u.is_admin, s.last_seen FROM sessions s JOIN users u ON u.id = s.user_id
+                  WHERE s.token = ? AND s.expires > ?""", token, now)
+    if u and (u.pop("last_seen") or 0) < now - SEEN_SECONDS:
+        try:
+            db.run("UPDATE sessions SET last_seen=?, agent=?, ip=? WHERE token=?", now, *_client(request), token)
+        except sqlite3.Error:
+            pass
+    return u
+
+
+def session_id(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:24]
+
+
+def list_sessions(user_id: int, current: str | None) -> list[dict]:
+    rows = db.all("SELECT token, agent, ip, created, last_seen FROM sessions WHERE user_id=? AND expires>?", user_id, time.time())
+    items = [{"id": session_id(r["token"]), "agent": r["agent"], "ip": r["ip"], "created": r["created"],
+              "last_seen": r["last_seen"] or r["created"], "current": r["token"] == current} for r in rows]
+    return sorted(items, key=lambda x: (x["current"], x["last_seen"]), reverse=True)
+
+
+def end_session(user_id: int, sid: str) -> bool:
+    for row in db.all("SELECT token FROM sessions WHERE user_id=?", user_id):
+        if hmac.compare_digest(session_id(row["token"]).encode(), sid.encode()):
+            db.run("DELETE FROM sessions WHERE token=?", row["token"])
+            return True
+    return False
+
+
+def end_other_sessions(user_id: int, current: str | None):
+    db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", user_id, current or "")
 
 
 def current_user(request: Request):

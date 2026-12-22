@@ -148,6 +148,10 @@ def init():
         if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_auto_reasoning'").fetchone():
             c.execute("UPDATE model_connections SET reasoning_mode='auto' WHERE reasoning_mode='none' AND kind<>'anthropic'")
             c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_auto_reasoning','true')")
+        session_columns = {row[1] for row in c.execute("PRAGMA table_info(sessions)")}
+        for name, definition in {"agent": "TEXT NOT NULL DEFAULT ''", "ip": "TEXT NOT NULL DEFAULT ''", "last_seen": "REAL"}.items():
+            if name not in session_columns:
+                c.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
         if "permissions" not in {row[1] for row in c.execute("PRAGMA table_info(mcp_servers)")}:
             c.execute("ALTER TABLE mcp_servers ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'")
         usage_columns = {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}

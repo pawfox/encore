@@ -70,13 +70,13 @@ def auth_status(request: Request):
 
 
 @app.post("/api/auth/setup")
-def setup(c: Creds, response: Response):
+def setup(c: Creds, request: Request, response: Response):
     if db.one("SELECT COUNT(*) n FROM users")["n"]:
         raise HTTPException(400, "Already set up")
     auth.validate_new(c.username, c.password)
     uid = db.run("INSERT INTO users(username,pw_hash,is_admin,created) VALUES(?,?,1,?)",
                  c.username, auth.hash_password(c.password), time.time())
-    auth.set_cookie(response, auth.create_session(uid))
+    auth.set_cookie(response, auth.create_session(uid, request))
     return {"ok": True}
 
 
@@ -97,7 +97,7 @@ def login(c: LoginIn, request: Request, response: Response):
             return {"ok": False, "needs_code": True}
         if _check_code(u, c.code, ip) == "recovery":
             audit.log(u["id"], "Recovery code used", f"from {ip}")
-    auth.set_cookie(response, auth.create_session(u["id"]))
+    auth.set_cookie(response, auth.create_session(u["id"], request))
     audit.log(u["id"], "Signed in", f"from {ip}")
     return {"ok": True}
 
@@ -154,7 +154,7 @@ def two_factor_enable(c: CodeIn, request: Request, u=Depends(current_user)):
         codes = twofactor.finish(u["id"], c.code)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    auth.end_other_sessions(u["id"], request.cookies.get(auth.COOKIE))
     audit.log(u["id"], "Two-factor turned on")
     return {"codes": codes}
 
@@ -188,8 +188,28 @@ def change_password(p: PwChange, request: Request, u=Depends(current_user)):
         raise HTTPException(400, "Current password is wrong")
     auth.validate_new(u["username"], p.new)
     db.update("users", u["id"], pw_hash=auth.hash_password(p.new))
-    db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    auth.end_other_sessions(u["id"], request.cookies.get(auth.COOKIE))
     audit.log(u["id"], "Password changed", "")
+    return {"ok": True}
+
+
+@app.get("/api/auth/sessions")
+def list_sessions(request: Request, u=Depends(current_user)):
+    return auth.list_sessions(u["id"], request.cookies.get(auth.COOKIE))
+
+
+@app.delete("/api/auth/sessions")
+def end_other_sessions(request: Request, u=Depends(current_user)):
+    auth.end_other_sessions(u["id"], request.cookies.get(auth.COOKIE))
+    audit.log(u["id"], "Logged out other devices")
+    return {"ok": True}
+
+
+@app.delete("/api/auth/sessions/{sid}")
+def end_session(sid: str, u=Depends(current_user)):
+    if not auth.end_session(u["id"], sid):
+        raise HTTPException(404, "That device is already logged out.")
+    audit.log(u["id"], "Logged out a device")
     return {"ok": True}
 
 
