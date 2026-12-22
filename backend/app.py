@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers, twofactor
+from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, previews, notifications, reminders, providers, twofactor
 from .auth import admin_user, confirmed_admin, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -345,7 +345,7 @@ def put_settings(data: dict, u=Depends(current_user)):
         raise HTTPException(400, "Unknown time zone")
     clean.update(display_name=str(data.get("display_name") or "").strip()[:64],
                  default_reasoning=reasoning, time_format=time_format, timezone=timezone)
-    for key in ("default_web", "default_apps", "auto_scroll", "suggestions_enabled", "show_metrics", "system_tasks"):
+    for key in ("default_web", "default_apps", "auto_scroll", "auto_preview", "suggestions_enabled", "show_metrics", "system_tasks"):
         if not isinstance(data.get(key), bool):
             raise HTTPException(400, f"{key} must be true or false")
         clean[key] = data[key]
@@ -1934,6 +1934,19 @@ async def new_code_session(data: NewCodeSession, u=Depends(current_user)):
 @app.get("/api/code/sessions/{sid}")
 def get_code_session(sid: str, u=Depends(current_user)):
     return coder.public(_code_session(sid, u))
+
+
+@app.get("/api/code/sessions/{sid}/preview")
+async def preview_code_file(sid: str, path: str, u=Depends(current_user)):
+    s = _code_session(sid, u)
+    if not s["device_id"]:
+        raise HTTPException(400, "This session's device was removed")
+    try:
+        return await previews.build(s["device_id"], s["cwd"], path[:4000])
+    except (devices.DeviceOffline, TimeoutError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/code/sessions/{sid}/messages")

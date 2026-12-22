@@ -476,6 +476,8 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "- Before a group of tool calls, say in one short sentence what you're about to do. Work autonomously; when a "
             "decision is truly the user's (an approach, an ambiguity you can't settle from the code), call ask_user with 2-3 "
             "concrete options and mark the one you'd pick as recommended. Don't ask what you can find out yourself.\n"
+            "- The user can open HTML and SVG files you write in the working directory with the Preview button on that step; it "
+            "includes the page's own CSS and script files. Don't start a server only to show them a static page.\n"
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."

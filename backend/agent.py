@@ -261,7 +261,9 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
          f"Today is {now.strftime('%A, %B %d, %Y')} ({_zone_label(now, settings)}, UTC{now.strftime('%z')}); each user message notes when it was sent. "
          "Answer clearly. Use Markdown (headings, lists, tables, code blocks) when it improves readability. "
          "Speak directly to the user: never narrate your own reasoning, plans or tool use in the reply "
-         "(no \"The user wants…\" or \"I should call…\") — just give the answer.")
+         "(no \"The user wants…\" or \"I should call…\") — just give the answer. "
+         "When the user asks for a web page, a visual or interactive demo, or an SVG, give it as one complete html or svg code "
+         "block with its CSS and scripts inside: they can run it with the block's Preview button.")
     if incognito:
         s += "\nThis is an incognito conversation. Chat history is not saved. Memory changes, reminders, and connected apps are unavailable; do not claim to save anything. Saved personalization, if provided, is read-only."
     if not task_mode:

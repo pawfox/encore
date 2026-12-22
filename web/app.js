@@ -406,6 +406,22 @@ function canPreview(code, lang) {
   return ["", "xml"].includes(lang) && /^\s*(<\?xml[^>]*\?>\s*)?(<!doctype (html|svg)|<html[\s>]|<svg[\s>])/i.test(code);
 }
 
+const isWholePage = code => /<!doctype html|<html[\s>]|<body[\s>]/i.test(code) || /^\s*(<\?xml[^>]*\?>\s*)?(<!doctype svg[^>]*>\s*)?<svg[\s>]/i.test(code);
+function lastWholePage(src) {
+  const lines = String(src || "").replace(/\r/g, "").split("\n");
+  let found = "";
+  for (let i = 0; i < lines.length; i++) {
+    const fence = lines[i].match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+    if (!fence) continue;
+    const start = ++i;
+    while (i < lines.length && !lines[i].trim().startsWith(fence[1])) i++;
+    if (i >= lines.length) break;
+    const code = lines.slice(start, i).join("\n");
+    if (canPreview(code, fence[2]) && isWholePage(code)) found = code;
+  }
+  return found;
+}
+
 function markdownBlocks(src) {
   const lines = String(src || "").replace(/\r/g, "").split("\n");
   const out = []; let i = 0;
@@ -1732,6 +1748,7 @@ async function streamReply(body, applyLocal, resumeId = null) {
   const privateMode = S.incognito, session = S.chatSession, connectionId = S.connectionId, modelName = currentModel();
   S.apiFailed = false;
   applyLocal();
+  PV.dismissed = false; PV.auto = "";
   const privateHistory = privateMode ? S.chat.messages.map(message => ({ role: message.role, content: message.content || "", images: message.role === "user" ? message.images || [] : [],
     documents: message.role === "user" ? message.documents || [] : [],
     image_prompts: message.role === "assistant" ? (message.steps || []).filter(s => s.type === "image" && s.url).map(s => s.prompt || "").slice(0, 4) : [] })) : [];
@@ -1761,7 +1778,8 @@ async function streamReply(body, applyLocal, resumeId = null) {
     if (S.controller === ctrl && !ctrl.signal.aborted) retry.hidden = false;
   }, () => { retry.hidden = true; });
   let pending = false;
-  const refresh = () => { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; fillAssistant(wrap, m, true); scrollDown(); }); } };
+  const refresh = () => { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; fillAssistant(wrap, m, true); preview(); scrollDown(); }); } };
+  const preview = () => { if (S.controller === ctrl && !ctrl.signal.aborted && session === S.chatSession && S.view === "chat") autoPreviewReply(m.content); };
   let chatId = resumeId || S.chatId;
   S.liveChatId = privateMode ? null : chatId;
   let accepted = false;
@@ -1819,6 +1837,7 @@ async function streamReply(body, applyLocal, resumeId = null) {
     if (err.name !== "AbortError") { if (connectionId) S.apiFailed = true; m.error = err.message; }
   }
   stall.stop(); retry.remove();
+  preview();
   if (S.controller === ctrl) S.liveChatId = null;
   if (!accepted && (body.images?.length || body.documents?.length) && !retryRequested && session === S.chatSession) {
     S.images = body.images || []; S.documents = body.documents || []; $("input").value = body.content || "";
@@ -2804,7 +2823,7 @@ function generalTab(p) {
     <div class="sec"><div class="line"><div><label for="helperModelPref">Helper model</label><div class="sub" style="margin:0">Runs the helpers coding agents start to read and search. Falls back to the session's model when it can't be reached.</div></div><select class="field preference-select form-model-select" id="helperModelPref"></select></div></div>
     <div class="sec"><div class="line"><label for="defaultReasoningPref">Default reasoning</label><select class="field preference-select" id="defaultReasoningPref">${REASONING_LEVELS.map((level,i) => `<option value="${level}" ${level === (S.settings.default_reasoning || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></div></div>
     <div class="sec"><span class="lbl">Default tools</span>${[["defaultWebPref","default_web","Search"],["defaultAppsPref","default_apps","Apps"]].map(([id,key,label]) => `<div class="line preference-line"><span id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div>`).join("")}</div>
-    ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
+    ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["autoPreviewPref","auto_preview","Open web page previews automatically"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
     <div class="sec"><div class="line"><label for="timeFormatPref">Time format</label><select class="field preference-select" id="timeFormatPref">${[["system","Automatic"],["12h","12-hour"],["24h","24-hour"]].map(([value,label]) => `<option value="${value}" ${value === (S.settings.time_format || "system") ? "selected" : ""}>${label}</option>`).join("")}</select></div></div>
     <div class="sec"><div class="line"><div><label for="timezonePref">Time zone</label>${!S.settings.timezone && S.settings.server_timezone !== deviceTz() ? `<div class="sub" style="margin:0">This device is in ${esc(deviceTz())}</div>` : ""}</div><select class="field preference-select" id="timezonePref">${timezoneOptions()}</select></div></div>
     <div class="sec"><div class="line"><span class="lbl" id="tokenSpeedLabel">Show token speed (tok/s)</span><button class="switch ${prefs.showTokenSpeed ? "on" : ""}" id="tokenSpeedToggle" role="switch" aria-checked="${!!prefs.showTokenSpeed}" aria-labelledby="tokenSpeedLabel"></button></div></div>
@@ -2860,7 +2879,7 @@ function generalTab(p) {
       finally { input.value = S.settings[key] || (key === "time_format" ? "system" : key === "default_reasoning" ? "off" : ""); input.disabled = false; }
     };
   }
-  for (const [id, key] of [["defaultWebPref","default_web"],["defaultAppsPref","default_apps"],["autoScrollPref","auto_scroll"],["suggestionsPref","suggestions_enabled"],["metricsPref","show_metrics"],["systemTasksPref","system_tasks"]]) {
+  for (const [id, key] of [["defaultWebPref","default_web"],["defaultAppsPref","default_apps"],["autoScrollPref","auto_scroll"],["autoPreviewPref","auto_preview"],["suggestionsPref","suggestions_enabled"],["metricsPref","show_metrics"],["systemTasksPref","system_tasks"]]) {
     const button = $(id);
     button.onclick = async () => {
       button.disabled = true;
@@ -3752,7 +3771,10 @@ function codeEvent(ev) {
   const s = c.session;
   if (!s) return;
   if (ev.t === "session") {
+    const wasBusy = busyNow();
     const { t, ...rest } = ev; Object.assign(s, rest);
+    if (!wasBusy && busyNow()) PV.dismissed = false;
+    if (wasBusy && !busyNow()) autoPreviewTurn();
     renderCodeHeader(); renderCodeComposer(); renderCodePlan();
     if (s.messages.length) queueCodeMsg(s.messages.length - 1);
   } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); renderCodePlan(); }
@@ -4009,6 +4031,27 @@ function diffHtml(diff) {
   }).join("")}</pre>`;
 }
 
+function previewPath(st) {
+  if (st.status !== "done" || !["write_file", "edit_file"].includes(st.tool)) return "";
+  const path = st.path || st.args?.path || "";
+  return /\.(html?|svg|css)$/i.test(path) || (/\.m?js$/i.test(path) && lastPage()) ? path : "";
+}
+function lastPage() {
+  const steps = (S.code?.session?.messages || []).flatMap(m => m.parts || []);
+  const page = steps.findLast(p => p.type === "tool" && p.status === "done" && ["write_file", "edit_file"].includes(p.tool) && /\.html?$/i.test(p.path || ""));
+  return page?.path || "";
+}
+async function previewFile(path, auto = false) {
+  const id = S.code?.id; if (!id) return;
+  const load = () => api(`/api/code/sessions/${encodeURIComponent(id)}/preview?path=${encodeURIComponent(path)}`);
+  if (/\.(css|m?js)$/i.test(path)) path = lastPage() || path;
+  try {
+    const file = await load();
+    if (S.code?.id !== id) return;
+    if (auto && (!canAutoPreview() || busyNow() || !isWholePage(file.code) || file.missing.some(name => /\.(jsx|tsx?|vue|svelte)\b/i.test(name)))) return;
+    showPreview(file.code, { ...file, load });
+  } catch (e) { if (!auto) toast(e.message); }
+}
 function renderCodeStep(pe, st) {
   if (!pe.firstElementChild) {
     pe.className = "cstep";
@@ -4028,6 +4071,8 @@ function renderCodeStep(pe, st) {
     if (st.endpoint) meta.push(`<span title="Model server">${esc(st.endpoint)}</span>`);
   }
   if (st.secs != null && st.status !== "running" && st.secs >= 0.5) meta.push(`${st.secs}s`);
+  const page = previewPath(st);
+  if (page) meta.push(`<button class="view-browser" data-preview-file="${esc(page)}">Preview</button>`);
   if (st.status === "running") meta.push(`<span class="spin"></span>`);
 
   let bodyHtml = "";
@@ -4100,7 +4145,24 @@ const PREVIEW_STORAGE = `<script>for (const name of ["localStorage", "sessionSto
       removeItem: k => { data.delete(String(k)); }, clear: () => data.clear(), key: i => [...data.keys()][i] ?? null, get length() { return data.size; } } });
   }
 }<\/script>`;
-const PV = { code: "", online: false };
+const PV = { code: "", online: false, file: null, dismissed: false, auto: "" };
+const canAutoPreview = () => S.settings.auto_preview !== false && !PV.dismissed && innerWidth >= 800;
+
+function autoPreviewReply(content) {
+  if (!canAutoPreview()) return;
+  const code = lastWholePage(content);
+  if (!code || code === PV.auto) return;
+  PV.auto = code;
+  showPreview(code);
+}
+
+async function autoPreviewTurn() {
+  const c = S.code, parts = c?.session?.messages.findLast(m => m.role === "assistant")?.parts || [];
+  const wrote = parts.filter(p => p.type === "tool" && previewPath(p)).map(p => p.path || p.args?.path);
+  if (!wrote.length || !canAutoPreview()) return;
+  const path = wrote.findLast(p => /\.html?$/i.test(p)) || (wrote.some(p => /\.(css|m?js)$/i.test(p)) && lastPage()) || wrote.findLast(p => /\.svg$/i.test(p));
+  if (path) await previewFile(path, true);
+}
 
 function previewDocument(code, online) {
   const web = online ? " https:" : "";
@@ -4116,22 +4178,38 @@ function runPreview() {
   frame.title = "Preview"; frame.setAttribute("sandbox", "allow-scripts allow-forms"); frame.referrerPolicy = "no-referrer";
   frame.srcdoc = previewDocument(PV.code, PV.online);
   $("pvView").replaceChildren(frame);
-  $("pvNet").hidden = PV.online || !/(?:src|href)\s*=\s*["']?(?:https:)?\/\/|(?:url\(|from|import|fetch)\s*\(?\s*["'`]?https:\/\//i.test(PV.code.replace(/<a\s[^>]*>/gi, ""));
+  $("pvTitle").textContent = PV.file?.path || "Preview";
+  const missing = PV.file?.missing || [];
+  $("pvNote").hidden = !missing.length;
+  $("pvNote").textContent = missing.length ? `Not included: ${missing.join(", ")}` : "";
+  $("pvNet").hidden = PV.online || !PV.file?.web && !/(?:src|href)\s*=\s*["']?(?:https:)?\/\/|(?:url\(|from|import|fetch)\s*\(?\s*["'`]?https:\/\//i.test(PV.code.replace(/<a\s[^>]*>/gi, ""));
 }
 
-function showPreview(code) {
+async function restartPreview() {
+  const file = PV.file;
+  if (file) {
+    try {
+      const fresh = await file.load();
+      if (PV.file !== file) return;
+      PV.file = { ...fresh, load: file.load }; PV.code = fresh.code;
+    } catch (e) { toast(e.message); return; }
+  }
+  runPreview();
+}
+
+function showPreview(code, file = null) {
   if (bpOpen()) { BP.dismissed = true; showBrowser(false); }
-  PV.code = code; PV.online = false;
+  PV.code = code; PV.file = file; PV.online = false;
   $("previewPane").hidden = false;
   if (innerWidth >= 800 && innerWidth < 1500) setSidebar(false);
   runPreview();
 }
 
 function closePreview() {
-  $("previewPane").hidden = true; $("pvView").replaceChildren(); PV.code = "";
+  $("previewPane").hidden = true; $("pvView").replaceChildren(); PV.code = ""; PV.file = null;
 }
-$("pvReload").onclick = runPreview;
-$("pvHide").onclick = closePreview;
+$("pvReload").onclick = restartPreview;
+$("pvHide").onclick = () => { PV.dismissed = true; closePreview(); };
 $("pvAllow").onclick = () => { PV.online = true; runPreview(); };
 
 function showBrowser(show = true) {
@@ -4232,6 +4310,13 @@ function focusBrowserKeys() { $("bpKeys").focus({ preventScroll: true }); }
     else if (tab) bpQueue({ kind: "switch_tab", tab: +tab.dataset.tab });
     else if (e.target.closest("[data-newtab]")) { bpQueue({ kind: "new_tab" }); $("bpUrl").focus(); }
   };
+  document.addEventListener("click", (e) => {
+    const button = e.target.closest("[data-preview-file]");
+    if (!button) return;
+    e.preventDefault(); e.stopPropagation();
+    button.disabled = true;
+    previewFile(button.dataset.previewFile).finally(() => { button.disabled = false; });
+  });
   document.addEventListener("click", (e) => {
     if (!e.target.closest("[data-view-browser]")) return;
     e.preventDefault(); e.stopPropagation();

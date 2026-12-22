@@ -20,7 +20,7 @@ def user_settings(user_id: int) -> dict:
             "system_connection_id": None, "system_model": "",
             "helper_connection_id": None, "helper_model": "",   # coding agents' helpers; None = the session's model
             "custom": "", "temp": 0.7, "memory": True, "auto_memory": True, "display_name": "", "default_reasoning": "off",
-            "default_web": True, "default_apps": True, "auto_scroll": True, "suggestions_enabled": True, "show_metrics": True,
+            "default_web": True, "default_apps": True, "auto_scroll": True, "auto_preview": True, "suggestions_enabled": True, "show_metrics": True,
             "system_tasks": True,   # chat titles and suggestions written by the System model
             "time_format": "system", "timezone": None, "comfyui_url": "", "image_workflow": None, "image_workflow_name": "",   # IANA name; "" = the server's zone; None = not chosen yet (the app sets the device's)
             **(row["data"] if row else {})}
