@@ -80,6 +80,11 @@ CREATE TABLE IF NOT EXISTS code_sessions (
   created REAL NOT NULL, updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS code_sessions_user ON code_sessions(user_id, updated);
+CREATE TABLE IF NOT EXISTS code_previews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES code_sessions(id) ON DELETE CASCADE,
+  path TEXT NOT NULL, code TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS code_previews_session ON code_previews(session_id, path, id);
 CREATE TABLE IF NOT EXISTS share_settings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL DEFAULT '{}'
 );

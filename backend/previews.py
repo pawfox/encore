@@ -1,10 +1,12 @@
 import base64
 import html
+import logging
 import posixpath
 import re
+import time
 from urllib.parse import unquote
 
-from . import devices
+from . import db, devices
 
 PAGES = (".html", ".htm", ".svg")
 TYPES = {".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript", ".svg": "image/svg+xml"}
@@ -12,6 +14,9 @@ ALLOWED = {"link": (".css",), "script": (".js", ".mjs"), "img": (".svg",)}
 MAX_CHARS = 4_000_000
 MAX_FILES = 40
 LINE_LIMIT = 2000
+MAX_SAVED_CHARS = 2_000_000
+VERSIONS_PER_PAGE = 15
+VERSIONS_PER_SESSION = 60
 
 TAG = re.compile(r"<(link|script|img)\b[^>]*>", re.I)
 ATTRIBUTE = re.compile(r"""(\s(src|href)\s*=\s*)("[^"]*"|'[^']*'|[^\s"'>]+)""", re.I)
@@ -124,3 +129,49 @@ async def build(device_id: int, cwd: str, path: str) -> dict:
     if not name.lower().endswith(".svg"):
         text = await page.tags(text, posixpath.dirname(name))
     return {"path": name, "code": text, "missing": list(dict.fromkeys(page.missing))[:10], "web": page.web}
+
+
+def remember(sid: str, page: dict) -> dict:
+    last = db.one("SELECT id, code FROM code_previews WHERE session_id=? AND path=? ORDER BY id DESC LIMIT 1", sid, page["path"])
+    version = last["id"] if last and last["code"] == page["code"] else None
+    if version is None and len(page["code"]) <= MAX_SAVED_CHARS and db.one("SELECT id FROM code_sessions WHERE id=?", sid):
+        version = db.run("INSERT INTO code_previews(session_id,path,code,data,created) VALUES(?,?,?,?,?)", sid, page["path"], page["code"],
+                         {"missing": page["missing"], "web": page["web"]}, time.time())
+        db.run("DELETE FROM code_previews WHERE session_id=? AND path=? AND id NOT IN "
+               "(SELECT id FROM code_previews WHERE session_id=? AND path=? ORDER BY id DESC LIMIT ?)",
+               sid, page["path"], sid, page["path"], VERSIONS_PER_PAGE)
+        db.run("DELETE FROM code_previews WHERE session_id=? AND id NOT IN "
+               "(SELECT id FROM code_previews WHERE session_id=? ORDER BY id DESC LIMIT ?)", sid, sid, VERSIONS_PER_SESSION)
+    versions = db.all("SELECT id, created FROM code_previews WHERE session_id=? AND path=? ORDER BY id", sid, page["path"])
+    return {**page, "version": version, "versions": versions}
+
+
+def saved(sid: str, version: int) -> dict | None:
+    row = db.one("SELECT * FROM code_previews WHERE session_id=? AND id=?", sid, version)
+    return {"path": row["path"], "code": row["code"], "version": row["id"], **row["data"]} if row else None
+
+
+def _written(message: dict) -> list[str]:
+    return [p.get("path") or (p.get("args") or {}).get("path") or "" for p in message.get("parts") or []
+            if p.get("type") == "tool" and p.get("status") == "done" and p.get("tool") in ("write_file", "edit_file")]
+
+
+def page_for(messages: list) -> str | None:
+    recent = _written(messages[-1]) if messages else []
+
+    def last(paths, *kinds):
+        return next((p for p in reversed(paths) if p.lower().endswith(kinds)), None)
+    page = last(recent, ".html", ".htm")
+    if not page and last(recent, ".css", ".js", ".mjs"):
+        page = last([p for m in messages for p in _written(m)], ".html", ".htm")
+    return page or last(recent, ".svg")
+
+
+async def capture(s: dict):
+    path = page_for(s["messages"])
+    if not path or not s.get("device_id"):
+        return
+    try:
+        remember(s["id"], await build(s["device_id"], s["cwd"], path))
+    except Exception:  # noqa: BLE001
+        logging.debug("could not save a preview version", exc_info=True)

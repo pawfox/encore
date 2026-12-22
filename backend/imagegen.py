@@ -24,7 +24,9 @@ from . import db, providers
 
 IMAGE_DIR = db.ROOT / "data" / "images"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "workflows"
-NAME = re.compile(r"[A-Za-z0-9_-]{8,40}\.png")
+NAME = re.compile(r"[A-Za-z0-9_-]{8,40}\.(png|jpg|webp|gif)")
+UPLOAD = re.compile(r"data:image/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)")
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_WORKFLOW_BYTES = 300_000
 MODEL_FILE = re.compile(r"\.(safetensors|sft|ckpt|pt|pth|bin|gguf)$", re.I)
 TEXT_INPUTS = ("text", "prompt", "text_g", "text_l", "positive")
@@ -300,6 +302,48 @@ async def _run(client, base, graph, started) -> bytes:
             await asyncio.sleep(1.5)   # ComfyUI frees on its next queue check, not before answering
         except httpx.HTTPError:
             pass
+
+
+def media_type(name: str) -> str:
+    return "image/" + name.rsplit(".", 1)[1].replace("jpg", "jpeg")
+
+
+def read_upload(image: str) -> tuple[str, bytes]:
+    found = UPLOAD.fullmatch(image) if len(image) <= 7_000_000 else None
+    if not found:
+        raise ValueError("Invalid image attachment")
+    try:
+        data = base64.b64decode(found[2], validate=True)
+    except ValueError as exc:
+        raise ValueError("Invalid image attachment") from exc
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError("Each image must be 5 MB or smaller")
+    return found[1], data
+
+
+def save_uploads(user_id: int, images: list[str]) -> list[str]:
+    ready = [read_upload(image) for image in images]
+    folder = IMAGE_DIR / str(user_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    names = []
+    for kind, data in ready:
+        names.append(f"{secrets.token_urlsafe(12)}.{kind.replace('jpeg', 'jpg')}")
+        (folder / names[-1]).write_bytes(data)
+    return names
+
+
+def data_url(user_id: int, name: str) -> str | None:
+    path = path_for(user_id, name)
+    if not path:
+        return None
+    return f"data:{media_type(name)};base64,{base64.b64encode(path.read_bytes()).decode()}"
+
+
+def remove(user_id: int, names: list[str]):
+    for name in names:
+        path = path_for(user_id, name)
+        if path:
+            path.unlink(missing_ok=True)
 
 
 def path_for(user_id: int, name: str):

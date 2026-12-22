@@ -905,6 +905,14 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .cs-composer .composer-input-row textarea { border: 0; background: transparent; padding: 0; border-radius: 0; max-height: 260px; font-size: 15px; }
 .cs-composer .comp-row { background: var(--panel); border: 1px solid var(--border); border-top: 0; border-radius: 0 0 18px 18px; padding: 6px 10px 10px; }
 .cs-composer .btn svg.i { width: 15px; height: 15px; }
+.cs-composer .attachments { background: var(--panel); border: 1px solid var(--border); border-bottom: 0; border-radius: 18px 18px 0 0; padding: 12px 16px 0; }
+.cs-composer .attachments:not([hidden]) + .composer-input-row { border-top: 0; border-radius: 0; }
+.comp-row .send.cs-stop { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+.comp-row .send[hidden] { display: none; }
+@media(max-width:359px) { #csThinkToggle span { display: none; } }
+.new-session .attachments { padding: 10px 0 0; }
+.msg.steer { margin: 14px 0; }
+.steer-note { font-size: 12.5px; color: var(--muted); padding: 4px 8px 0; }
 @media(max-width:600px) {
   /* Device card: details take the whole first line next to the icon; the buttons wrap underneath.
      (Without a basis the details column shrinks to nothing instead of wrapping.) */
@@ -915,6 +923,9 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .dev-where span:not(.tag) { white-space: normal; overflow-wrap: anywhere; }
   .cmd-row { flex-wrap: wrap; }
   .cstep-meta { display: none; }
+  .cstep-meta:has(.view-browser) { display: flex; font-size: 0; }
+  .cstep-meta:has(.view-browser) > :not(.view-browser) { display: none; }
+  .cstep .cstep-meta .view-browser { font-size: 13px; padding: 8px 0 8px 10px; }
   /* Session list: long folder paths wrap instead of pushing the status pill off. */
   #codeSessions .meta .mono { overflow-wrap: anywhere; }
   /* Session header: one compact row; Rename/Delete become icons. */
@@ -926,10 +937,11 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .cs-composer .composer-input-row { padding: 10px 12px 6px; }
   .cs-composer .composer-input-row .model-selector { min-height: 38px; padding: 6px 8px; }
   .cs-composer .comp-row { gap: 6px; padding: 6px 8px 8px; }
-  .cs-composer .comp-row > .toggle[data-o="web"] { padding: 6px 9px; }
-  .cs-composer .comp-row > .toggle[data-o="web"] .lbl { display: none; }
-  .cs-composer .comp-row > #csHint:empty { display: none; }
-  .cs-composer .comp-row > #csHint { flex: 0 1 auto; min-width: 0; font-size: 12.5px; }
+  .cs-composer .comp-row > .toggle[data-o] { padding: 6px 9px; }
+  .cs-composer .comp-row > .toggle[data-o] .lbl { display: none; }
+  .cs-composer .comp-row > .toggle, .cs-composer .comp-row > .send, .cs-composer .comp-row > .icon-btn { flex: none; }
+  .cs-composer .comp-row > #csHint:empty, .cs-composer .comp-row:has(> .cs-stop:not([hidden])) > #csHint { display: none; }
+  .cs-composer .comp-row > #csHint { flex: 0 1 auto; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* iOS zooms the whole page into any text field or dropdown under 16px, and stays zoomed. */
   .cs-composer textarea, .mode-pick .field, .approve-bar .field, .new-session .field { font-size: 16px; }
   .approve-bar .field { flex: 1 1 100%; order: 1; }
@@ -1079,7 +1091,11 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 /* Browser panel: the user's server-side browser, live */
 #browserPane, #previewPane { width: clamp(380px, 45vw, 960px); flex-shrink: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--bg); min-width: 0; }
 #browserPane[hidden], #previewPane[hidden] { display: none; }
-.pv-title { flex: 1; min-width: 0; padding: 0 8px; font-weight: 500; }
+.pv-title { flex: 1; min-width: 0; padding: 0 8px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-versions { display: flex; align-items: center; flex: none; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pv-versions[hidden] { display: none; }
+.pv-versions button:disabled { opacity: .3; cursor: default; }
+.pv-newer .i { transform: scaleX(-1); }
 #pvNet > span { flex: 1; }
 .pv-view { flex: 1; min-height: 0; display: flex; background: #fff; }
 .pv-view iframe { flex: 1; width: 100%; border: 0; background: #fff; color-scheme: light; }

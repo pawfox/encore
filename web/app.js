@@ -407,9 +407,9 @@ function canPreview(code, lang) {
 }
 
 const isWholePage = code => /<!doctype html|<html[\s>]|<body[\s>]/i.test(code) || /^\s*(<\?xml[^>]*\?>\s*)?(<!doctype svg[^>]*>\s*)?<svg[\s>]/i.test(code);
-function lastWholePage(src) {
+function wholePages(src) {
   const lines = String(src || "").replace(/\r/g, "").split("\n");
-  let found = "";
+  const found = [];
   for (let i = 0; i < lines.length; i++) {
     const fence = lines[i].match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
     if (!fence) continue;
@@ -417,7 +417,7 @@ function lastWholePage(src) {
     while (i < lines.length && !lines[i].trim().startsWith(fence[1])) i++;
     if (i >= lines.length) break;
     const code = lines.slice(start, i).join("\n");
-    if (canPreview(code, fence[2]) && isWholePage(code)) found = code;
+    if (canPreview(code, fence[2]) && isWholePage(code)) found.push(code);
   }
   return found;
 }
@@ -459,7 +459,7 @@ function markdownBlocks(src) {
   return out;
 }
 function flash(btn, label) { const old = btn.innerHTML; btn.innerHTML = icon("check") + (label || ""); setTimeout(() => btn.innerHTML = old, 1300); }
-window.previewCode = (btn) => showPreview(btn.closest("pre").querySelector("code").textContent);
+window.previewCode = (btn) => showPreview(btn.closest("pre").querySelector("code").textContent, null, chatPages());
 window.copyCode = (btn) => copyCommand(btn, btn.closest("pre").querySelector("code").innerText, "Copied");
 
 // ---------------------------------------------------------------- small helpers
@@ -1008,7 +1008,7 @@ function userEl(content, opts = {}) {
   wrap.innerHTML = `<div class="bubble"></div><div class="msg-actions"><button title="Copy">${icon("copy")}</button>${opts.onEdit ? `<button title="Edit">${icon("edit")}</button>` : ""}</div>`;
   const bubble = wrap.querySelector(".bubble"); bubble.textContent = content;
   for (const src of opts.images || []) {
-    if (!/^data:image\/(png|jpeg|webp|gif);base64,/.test(src)) continue;
+    if (!/^(data:image\/(png|jpeg|webp|gif);base64,|\/api\/images\/[\w-]+\.(png|jpg|webp|gif)$)/.test(src)) continue;
     const img = document.createElement("img"); img.src = src; img.alt = "Attached image"; img.className = "message-image"; bubble.appendChild(img);
   }
   for (const d of opts.documents || []) {
@@ -1496,17 +1496,62 @@ $("composerPlus").addEventListener("keydown", event => {
 });
 window.addEventListener("resize", () => { if ($("composerMenu").matches(":popover-open")) positionComposerMenu(); });
 $("attachImage").onclick = () => { $("composerMenu").hidePopover(); $("imageInput").click(); };
+async function readImages(files, list) {
+  for (const file of files) {
+    if (list.length >= 4) { toast("Attach up to 4 images per message."); break; }
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { toast("Choose PNG, JPEG, WebP, or GIF images."); continue; }
+    if (file.size > 5 * 1024 * 1024) { toast("Each image must be 5 MB or smaller."); continue; }
+    list.push(await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(new Error("Could not read image.")); reader.readAsDataURL(file); }));
+  }
+}
+function pastedImages(event, input) {
+  const files = Array.from(event.clipboardData?.items || [])
+    .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+    .map(item => item.getAsFile()).filter(Boolean);
+  if (!files.length) return files;
+  event.preventDefault();
+  const text = event.clipboardData.getData("text/plain");
+  if (text) input.setRangeText(text, input.selectionStart, input.selectionEnd, "end");
+  return files;
+}
+function imagePicker(input, box, changed = () => {}) {
+  const pics = { list: [], reading: false };
+  const draw = () => {
+    box.hidden = !pics.list.length;
+    box.replaceChildren(...pics.list.map((src, i) => {
+      const card = document.createElement("div"); card.className = "attachment";
+      const img = document.createElement("img"); img.src = src; img.alt = `Attachment ${i + 1}`;
+      const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "×"; remove.setAttribute("aria-label", `Remove image ${i + 1}`);
+      remove.onclick = () => { pics.list = pics.list.filter(x => x !== src); draw(); };
+      card.append(img, remove);
+      return card;
+    }));
+    changed();
+  };
+  pics.add = async files => {
+    if (pics.reading || !files.length) return;
+    pics.reading = true; changed();
+    const list = [...pics.list];
+    try { await readImages(files, list); } catch (e) { toast(e.message); }
+    pics.list = list; pics.reading = false; draw();
+  };
+  pics.sent = images => { pics.list = pics.list.filter(x => !images.includes(x)); draw(); };
+  pics.choose = () => {
+    const file = document.createElement("input");
+    file.type = "file"; file.multiple = true; file.accept = "image/png,image/jpeg,image/webp,image/gif";
+    file.onchange = () => pics.add(Array.from(file.files));
+    file.click();
+  };
+  input.addEventListener("paste", event => pics.add(pastedImages(event, input)));
+  return pics;
+}
 async function addImages(files) {
   if (S.controller || S.readingImages) return;
   S.readingImages = true; updateComposer();
   try {
-    for (const file of files) {
-      if (S.images.length >= 4) { toast("Attach up to 4 images per message."); break; }
-      if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) { toast("Choose PNG, JPEG, WebP, or GIF images."); continue; }
-      if (file.size > 5 * 1024 * 1024) { toast("Each image must be 5 MB or smaller."); continue; }
-      const src = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(new Error("Could not read image.")); reader.readAsDataURL(file); });
-      S.images.push(src); prefs.bg = false; savePrefs();
-    }
+    const before = S.images.length;
+    await readImages(files, S.images);
+    if (S.images.length > before) { prefs.bg = false; savePrefs(); }
   } catch (e) { toast(e.message); }
   finally { $("imageInput").value = ""; S.readingImages = false; renderAttachments(); updateComposer(); }
 }
@@ -1538,14 +1583,8 @@ async function addDocuments(files) {
 }
 $("docInput").onchange = () => addDocuments(Array.from($("docInput").files));
 $("input").addEventListener("paste", (event) => {
-  const files = Array.from(event.clipboardData?.items || [])
-    .filter(item => item.kind === "file" && item.type.startsWith("image/"))
-    .map(item => item.getAsFile()).filter(Boolean);
-  if (!files.length) return;
-  event.preventDefault();
-  const text = event.clipboardData.getData("text/plain");
-  if (text) $("input").setRangeText(text, $("input").selectionStart, $("input").selectionEnd, "end");
-  addImages(files); autosize();
+  const files = pastedImages(event, $("input"));
+  if (files.length) { addImages(files); autosize(); }
 });
 // Drag-and-drop images anywhere over the chat.
 let imageDragDepth = 0;
@@ -1557,7 +1596,7 @@ document.addEventListener("dragenter", event => {
 });
 document.addEventListener("dragover", event => {
   if (!isFileDrag(event)) return;
-  event.preventDefault(); event.dataTransfer.dropEffect = S.view === "chat" && !S.controller && !S.readingImages ? "copy" : "none";
+  event.preventDefault(); event.dataTransfer.dropEffect = S.view === "code" && S.code?.pics || S.view === "chat" && !S.controller && !S.readingImages ? "copy" : "none";
 });
 document.addEventListener("dragleave", event => {
   if (imageDragDepth > 0 && --imageDragDepth === 0) clearImageDrop();
@@ -1565,6 +1604,7 @@ document.addEventListener("dragleave", event => {
 document.addEventListener("drop", event => {
   if (!isFileDrag(event)) return;
   event.preventDefault(); clearImageDrop();
+  if (S.view === "code" && S.code?.pics) { S.code.pics.add(Array.from(event.dataTransfer.files)); $("csInput").focus(); return; }
   if (S.view !== "chat" || !S.user) return;
   if (S.controller || S.readingImages) { toast("Wait for the current operation before adding images."); return; }
   addImages(Array.from(event.dataTransfer.files)); $("input").focus();
@@ -1824,6 +1864,7 @@ async function streamReply(body, applyLocal, resumeId = null) {
           else { stall.text(); setGenerationPhase("Working with tools…"); }
         }
         else if (ev.t === "plan") { m.plan = ev.v; S.livePlan = { session, plan: ev.v }; if (session === S.chatSession) renderChatPlan(); }
+        else if (ev.t === "model") m.model = ev.v;
         else if (ev.t === "context") { if (session === S.chatSession) { S.liveContext = { session, v: ev.v }; renderContext(); } }
         // Model still loading; no "retry" yet.
         else if (ev.t === "loading") { stall.stop(); setGenerationPhase(`Loading ${String(ev.model || "model").split("/").pop()}…`); }
@@ -2821,6 +2862,7 @@ function generalTab(p) {
     <div class="sec"><div class="line"><div><span class="lbl" id="systemTasksPrefLabel">System tasks</span><div class="sub" style="margin:0">Let a model write chat titles and suggestions in the background. When off, chats are named after your first message.</div></div><button class="switch ${S.settings.system_tasks !== false ? "on" : ""}" id="systemTasksPref" role="switch" aria-checked="${S.settings.system_tasks !== false}" aria-labelledby="systemTasksPrefLabel"></button></div></div>
     <div class="sec" id="systemModelSec" ${S.settings.system_tasks === false ? "hidden" : ""}><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles and suggestions</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
     <div class="sec"><div class="line"><div><label for="helperModelPref">Helper model</label><div class="sub" style="margin:0">Runs the helpers coding agents start to read and search. Falls back to the session's model when it can't be reached.</div></div><select class="field preference-select form-model-select" id="helperModelPref"></select></div></div>
+    <div class="sec"><div class="line"><div><label for="backupModelPref">Backup model</label><div class="sub" style="margin:0">Takes over in chats, tasks and coding sessions when your model can't be reached or fails before it starts replying. If you pick a cloud model, those conversations are sent to it. Not used in incognito.</div></div><select class="field preference-select form-model-select" id="backupModelPref"></select></div></div>
     <div class="sec"><div class="line"><label for="defaultReasoningPref">Default reasoning</label><select class="field preference-select" id="defaultReasoningPref">${REASONING_LEVELS.map((level,i) => `<option value="${level}" ${level === (S.settings.default_reasoning || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></div></div>
     <div class="sec"><span class="lbl">Default tools</span>${[["defaultWebPref","default_web","Search"],["defaultAppsPref","default_apps","Apps"]].map(([id,key,label]) => `<div class="line preference-line"><span id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div>`).join("")}</div>
     ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["autoPreviewPref","auto_preview","Open web page previews automatically"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
@@ -2869,6 +2911,18 @@ function generalTab(p) {
     try { S.settings = await api("/api/settings", { method: "PUT", body: { helper_connection_id: connection_id, helper_model: model } }); }
     catch (err) { toast(err.message); }
     finally { helperModel.innerHTML = helperOptions(); helperModel.disabled = false; }
+  };
+  const backupModel = $("backupModelPref");
+  const backupOptions = () => `<option value="none" ${S.settings.backup_connection_id == null ? "selected" : ""}>None</option>` +
+    modelSelectOptions({ connection_id: S.settings.backup_connection_id, model: S.settings.backup_model }).replace(/^<option value="local"[^]*?<\/option>/, "");
+  backupModel.innerHTML = backupOptions();
+  ensureConnectionModels().then(() => { if (backupModel.isConnected) backupModel.innerHTML = backupOptions(); });
+  backupModel.onchange = async () => {
+    const [connection_id, model] = backupModel.value === "none" ? [null, ""] : JSON.parse(backupModel.value);
+    backupModel.disabled = true;
+    try { S.settings = await api("/api/settings", { method: "PUT", body: { backup_connection_id: connection_id, backup_model: model } }); }
+    catch (err) { toast(err.message); }
+    finally { backupModel.innerHTML = backupOptions(); backupModel.disabled = false; }
   };
   for (const [id, key] of [["displayNamePref","display_name"],["defaultReasoningPref","default_reasoning"],["timeFormatPref","time_format"],["timezonePref","timezone"]]) {
     const input = $(id);
@@ -3686,8 +3740,8 @@ function openNewSession(d) {
   const cwd = prefs.codeCwd[d.id] || (d.info?.roots || [""])[0] || "";
   el.innerHTML = `<div class="form-grid">
     <div><label for="nsCwd">Working folder</label><div class="cmd-row"><input class="field mono" id="nsCwd" value="${esc(cwd)}" spellcheck="false" autocomplete="off"><button class="btn ghost sm" id="nsBrowse" type="button">${icon("folder")} Browse</button></div><div id="nsBrowser"></div></div>
-    <div><label for="nsPrompt">Task</label><textarea class="field" id="nsPrompt" rows="4" placeholder="e.g. Add a --json flag to the CLI, update the README, and make sure the tests pass."></textarea></div>
-    <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o)}${codeModelSelectorHtml("ns")}${codeThinkToggleHtml("ns")}
+    <div><label for="nsPrompt">Task</label><textarea class="field" id="nsPrompt" rows="4" placeholder="e.g. Add a --json flag to the CLI, update the README, and make sure the tests pass."></textarea><div class="attachments" id="nsImages" hidden></div></div>
+    <div class="comp-row wrap"><button type="button" class="icon-btn" id="nsAttach" title="Attach images" aria-label="Attach images">${icon("image")}</button><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o)}${codeModelSelectorHtml("ns")}${codeThinkToggleHtml("ns")}
       <button class="btn sm" id="nsStart" style="margin-left:auto">${icon("play")} Start</button></div>
     <div class="meta" id="nsModeHint">${esc(modeHint(mode))}</div>
     <div class="err" id="nsErr"></div></div>
@@ -3703,15 +3757,18 @@ function openNewSession(d) {
   paintCodePickers(o, "ns");
   $("nsMode").onchange = () => { mode = $("nsMode").value; $("nsModeHint").textContent = modeHint(mode); };
   $("nsBrowse").onclick = () => browseFolder(d, $("nsCwd").value);
+  const pics = imagePicker($("nsPrompt"), $("nsImages"));
+  $("nsAttach").onclick = pics.choose;
   $("nsPrompt").focus();
   $("nsPrompt").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("nsStart").click(); };
   el.scrollIntoView({ block: "nearest" });
   $("nsStart").onclick = async () => {
     const prompt = $("nsPrompt").value.trim();
-    if (!prompt) { $("nsPrompt").focus(); return; }
+    if (pics.reading) return;
+    if (!prompt && !pics.list.length) { $("nsPrompt").focus(); return; }
     const btn = $("nsStart"); btn.disabled = true; $("nsErr").textContent = "";
     try {
-      const { id } = await api("/api/code/sessions", { body: { device_id: d.id, cwd: $("nsCwd").value.trim(), prompt, mode, ...o } });
+      const { id } = await api("/api/code/sessions", { body: { device_id: d.id, cwd: $("nsCwd").value.trim(), prompt, images: pics.list, mode, ...o } });
       prefs.codeMode = mode; prefs.codeCwd[d.id] = $("nsCwd").value.trim(); prefs.codeReasoning = o.reasoning_level; savePrefs();
       askNotify(); go("#code/" + id);
     } catch (e) { $("nsErr").textContent = e.message; btn.disabled = false; }
@@ -3747,6 +3804,7 @@ async function showCodeSession(id) {
     <div id="csBody" class="cs-body"><div class="empty-note"><span class="spin"></span></div></div>
     <div class="cs-composer" id="csComposer" hidden>
       <div class="cs-plan" id="csPlan" hidden></div>
+      <div class="attachments" id="csImages" hidden></div>
       <div class="composer-input-row">
         <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
         ${codeModelSelectorHtml("cs")}
@@ -3755,6 +3813,7 @@ async function showCodeSession(id) {
     </div>
     ${modelMenuPopover("csModelMenu")}
     ${reasoningMenuHtml("csReasoningMenu")}`;
+  S.code.pics = imagePicker($("csInput"), $("csImages"), () => { if (S.code?.id === id && S.code.session) renderCodeComposer(); });
   const es = S.codeES = new EventSource(`/api/code/sessions/${encodeURIComponent(id)}/events`);
   es.onmessage = e => { if (S.codeES === es) codeEvent(JSON.parse(e.data)); };
   es.onerror = async () => {
@@ -3862,7 +3921,9 @@ function renderCodeComposer(rebuild = false) {
   const busy = s.status === "running" || s.status === "waiting";
   if (rebuild || !c.o) {
     c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web, mcp: !!s.options.mcp };
-    $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="meta" id="csHint"></span><div class="composer-spacer"></div>${codeThinkToggleHtml("cs")}<button class="send" id="csSend" title="Send"></button>`;
+    $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="meta" id="csHint"></span><div class="composer-spacer"></div>${codeThinkToggleHtml("cs")}<button class="send cs-stop" id="csStop" title="Stop" aria-label="Stop" hidden><span class="stopsq"></span></button><button class="send" id="csSend" title="Send" aria-label="Send">${icon("up")}</button>`;
+    $("csOptions").insertAdjacentHTML("afterbegin", `<button type="button" class="icon-btn" id="csAttach" title="Attach images" aria-label="Attach images">${icon("image")}</button>`);
+    $("csAttach").onclick = c.pics.choose;
     wireToggles($("csOptions"), c.o);
     wireModelPicker("csModelSelector", "csModelMenu",
       () => ({ connectionId: c.o.connection_id, model: c.o.model }),
@@ -3874,22 +3935,32 @@ function renderCodeComposer(rebuild = false) {
       fitPrompt(input); renderCodeComposer();
       if (input.value.trim() && !busyNow()) warmSoon("code:" + c.id, `/api/code/sessions/${c.id}/warm`, { ...c.o });
     };
-    input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("csSend").disabled && !busyNow()) $("csSend").click(); } };
+    input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("csSend").disabled && !$("csSend").hidden) $("csSend").click(); } };
+    $("csStop").onclick = async () => {
+      const btn = $("csStop"); btn.disabled = true;
+      try { await api(`/api/code/sessions/${c.id}/stop`, { body: {} }); } catch (e) { toast(e.message); }
+      btn.disabled = false;
+    };
     $("csSend").onclick = async () => {
-      const id = c.id, btn = $("csSend");
-      if (busyNow()) { btn.disabled = true; try { await api(`/api/code/sessions/${id}/stop`, { body: {} }); } catch (e) { toast(e.message); } btn.disabled = false; return; }
-      const prompt = input.value.trim(); if (!prompt) return;
-      btn.disabled = true;
-      try { await api(`/api/code/sessions/${id}/messages`, { body: { prompt, ...c.o } }); Object.assign(c.session.options, c.o); input.value = ""; fitPrompt(input); stick = true; }
-      catch (e) { toast(e.message); }
-      btn.disabled = false; renderCodeComposer();
+      const written = input.value, prompt = written.trim(), images = [...c.pics.list], working = busyNow();
+      if (c.sending || c.pics.reading || (!prompt && !images.length)) return;
+      c.sending = true; renderCodeComposer();
+      try {
+        await api(`/api/code/sessions/${c.id}/messages`, { body: { prompt, images, ...c.o } });
+        if (!working) Object.assign(c.session.options, c.o);
+        if (input.value === written) input.value = "";
+        c.pics.sent(images); fitPrompt(input); stick = true;
+      } catch (e) { toast(e.message); }
+      c.sending = false;
+      if (S.code === c) renderCodeComposer();
     };
   }
   refreshCodePickers();
-  const btn = $("csSend");
-  btn.innerHTML = busy ? '<span class="stopsq"></span>' : icon("up");
-  btn.title = busy ? "Stop" : "Send";
-  btn.disabled = !busy && !$("csInput").value.trim();
+  const written = !!$("csInput").value.trim() || c.pics.list.length > 0;
+  $("csStop").hidden = !busy;
+  $("csSend").hidden = busy && !written && !c.pics.reading;
+  $("csSend").disabled = !written || c.pics.reading || !!c.sending;
+  $("csInput").placeholder = busy ? "Message the agent while it works" : "Reply, or give the agent a follow-up task";
   const d = s.device;
   $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? (waitingQuestion() ? "Waiting for your answer" : "Waiting for your approval") : "Working…") : "";
 }
@@ -3923,7 +3994,7 @@ function renderCodeMsg(i) {
   if (body.querySelector(":scope > .empty-note")) body.innerHTML = "";
   let el = c.els[i];
   if (m.role === "user") {
-    if (!el) { el = userEl(m.content); body.appendChild(el); c.els[i] = el; }
+    if (!el) { el = userEl(m.content, { images: (m.images || []).map(name => `/api/images/${name}`) }); body.appendChild(el); c.els[i] = el; }
     return;
   }
   const live = i === s.messages.length - 1 && busyNow();
@@ -3974,6 +4045,12 @@ function renderCodePart(pe, part, live) {
     return;
   }
   if (part.type === "notice") { setHTML(pe, `<div class="mem-note context-note">${icon("info")}<span>${esc(part.text)}</span></div>`); return; }
+  if (part.type === "user") {
+    pe.className = "msg user steer";
+    setHTML(pe, `<div class="bubble">${esc(part.text)}${(part.images || []).map(name => `<img class="message-image" src="/api/images/${esc(name)}" alt="Attached image">`).join("")}</div>${
+      part.pending ? `<div class="steer-note">The agent will read this after its current step</div>` : part.held ? `<div class="steer-note">The agent stopped before reading this. It will see it with your next message.</div>` : ""}`);
+    return;
+  }
   if (part.type === "tool") return renderCodeStep(pe, part);
   if (part.type === "question") return renderQuestion(pe, part, `/api/code/sessions/${S.code.id}/answer`);
 }
@@ -4043,13 +4120,14 @@ function lastPage() {
 }
 async function previewFile(path, auto = false) {
   const id = S.code?.id; if (!id) return;
-  const load = () => api(`/api/code/sessions/${encodeURIComponent(id)}/preview?path=${encodeURIComponent(path)}`);
+  const saved = `/api/code/sessions/${encodeURIComponent(id)}/preview`;
+  const load = () => api(`${saved}?path=${encodeURIComponent(path)}`);
   if (/\.(css|m?js)$/i.test(path)) path = lastPage() || path;
   try {
     const file = await load();
     if (S.code?.id !== id) return;
     if (auto && (!canAutoPreview() || busyNow() || !isWholePage(file.code) || file.missing.some(name => /\.(jsx|tsx?|vue|svelte)\b/i.test(name)))) return;
-    showPreview(file.code, { ...file, load });
+    showPreview(file.code, { ...file, load, saved });
   } catch (e) { if (!auto) toast(e.message); }
 }
 function renderCodeStep(pe, st) {
@@ -4145,16 +4223,17 @@ const PREVIEW_STORAGE = `<script>for (const name of ["localStorage", "sessionSto
       removeItem: k => { data.delete(String(k)); }, clear: () => data.clear(), key: i => [...data.keys()][i] ?? null, get length() { return data.size; } } });
   }
 }<\/script>`;
-const PV = { code: "", online: false, file: null, dismissed: false, auto: "" };
+const PV = { code: "", online: false, file: null, dismissed: false, auto: "", versions: [], at: 0 };
 const canAutoPreview = () => S.settings.auto_preview !== false && !PV.dismissed && innerWidth >= 800;
 
 function autoPreviewReply(content) {
   if (!canAutoPreview()) return;
-  const code = lastWholePage(content);
+  const pages = wholePages(content), code = pages.at(-1);
   if (!code || code === PV.auto) return;
   PV.auto = code;
-  showPreview(code);
+  showPreview(code, null, [...chatPages(), ...pages]);
 }
+const chatPages = () => S.view === "chat" ? (S.chat?.messages || []).filter(m => m.role === "assistant").flatMap(m => wholePages(m.content)) : [];
 
 async function autoPreviewTurn() {
   const c = S.code, parts = c?.session?.messages.findLast(m => m.role === "assistant")?.parts || [];
@@ -4185,29 +4264,73 @@ function runPreview() {
   $("pvNet").hidden = PV.online || !PV.file?.web && !/(?:src|href)\s*=\s*["']?(?:https:)?\/\/|(?:url\(|from|import|fetch)\s*\(?\s*["'`]?https:\/\//i.test(PV.code.replace(/<a\s[^>]*>/gi, ""));
 }
 
+function fileVersions(file) {
+  const saved = (file.versions || []).map(v => ({ id: v.id, created: v.created }));
+  return file.version == null ? [...saved, { code: file.code, file }] : saved;
+}
+function setVersions(versions, at) {
+  PV.versions = versions; PV.at = at;
+  $("pvVersions").hidden = versions.length < 2;
+  $("pvCount").textContent = `${at + 1} / ${versions.length}`;
+  const created = versions[at]?.created;
+  $("pvCount").title = created ? `Version from ${fmtTime(created)}` : "";
+  $("pvOlder").disabled = at <= 0; $("pvNewer").disabled = at >= versions.length - 1;
+}
+async function stepVersion(by) {
+  const { versions, file } = PV, at = PV.at + by, next = versions[at];
+  if (!next) return;
+  try {
+    const page = next.code != null ? next : await api(`${file.saved}/${next.id}`);
+    if (PV.versions !== versions || PV.at !== at - by) return;
+    PV.code = page.code; PV.online = false;
+    if (file) PV.file = { ...file, ...(next.file || page) };
+    setVersions(versions, at);
+    runPreview();
+  } catch (e) { toast(e.message); }
+}
+function savePreview() {
+  const svg = /^\s*(<\?xml[^>]*\?>\s*)?(<!doctype svg[^>]*>\s*)?<svg[\s>]/i.test(PV.code), kind = svg ? "svg" : "html";
+  const name = PV.file ? PV.file.path.split(/[\\/]/).pop() : `${(S.chat?.title || "page").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "page"}.${kind}`;
+  const url = URL.createObjectURL(new Blob([PV.code], { type: svg ? "image/svg+xml" : "text/html" }));
+  const link = document.createElement("a");
+  link.href = url; link.download = name;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 async function restartPreview() {
   const file = PV.file;
-  if (file) {
+  if (file && PV.at === PV.versions.length - 1) {
     try {
       const fresh = await file.load();
       if (PV.file !== file) return;
-      PV.file = { ...fresh, load: file.load }; PV.code = fresh.code;
+      PV.file = { ...fresh, load: file.load, saved: file.saved }; PV.code = fresh.code;
+      const versions = fileVersions(fresh);
+      setVersions(versions, versions.length - 1);
     } catch (e) { toast(e.message); return; }
   }
   runPreview();
 }
 
-function showPreview(code, file = null) {
+function showPreview(code, file = null, pages = []) {
   if (bpOpen()) { BP.dismissed = true; showBrowser(false); }
   PV.code = code; PV.file = file; PV.online = false;
+  if (file) { const versions = fileVersions(file); setVersions(versions, versions.length - 1); }
+  else {
+    const own = pages.map(x => x.trim()).filter((x, i, all) => all.lastIndexOf(x) === i), at = own.indexOf(code.trim());
+    setVersions((at < 0 ? [code] : own).map(x => ({ code: x })), Math.max(at, 0));
+  }
   $("previewPane").hidden = false;
   if (innerWidth >= 800 && innerWidth < 1500) setSidebar(false);
   runPreview();
 }
 
 function closePreview() {
-  $("previewPane").hidden = true; $("pvView").replaceChildren(); PV.code = ""; PV.file = null;
+  $("previewPane").hidden = true; $("pvView").replaceChildren(); PV.code = ""; PV.file = null; PV.versions = []; PV.at = 0;
 }
+$("pvOlder").onclick = () => stepVersion(-1);
+$("pvNewer").onclick = () => stepVersion(1);
+$("pvSave").onclick = savePreview;
 $("pvReload").onclick = restartPreview;
 $("pvHide").onclick = () => { PV.dismissed = true; closePreview(); };
 $("pvAllow").onclick = () => { PV.online = true; runPreview(); };

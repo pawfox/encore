@@ -355,7 +355,7 @@ def _drop_tools(tools, mcp_map):
 async def _note(msg, emit, text, shown_notices):
     if text in shown_notices:
         return
-    msg["steps"] = [s for s in msg["steps"] if s.get("type") != "notice"]
+    msg["steps"] = [s for s in msg["steps"] if s.get("type") != "notice" or s.get("backup")]
     msg["steps"].append({"type": "notice", "text": text})
     await emit("steps", msg)
 
@@ -836,7 +836,7 @@ def thinking_options(think=False, reasoning_level=None):
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
                     helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False,
-                    extra_tools: dict | None = None, approve=None) -> dict:
+                    extra_tools: dict | None = None, approve=None, backup: dict | None = None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
     extra_tools: {name: (spec, handler[, free])} the caller adds; `await handler(args, step)` returns the result text.
@@ -884,7 +884,26 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     started, sent = time.perf_counter(), time.time()
     limit, context, exact = None, None, None
 
+    async def use_backup(exc):
+        nonlocal connection, backup, loading
+        failed, connection, backup = connection, backup, None
+        if isinstance(exc, httpx.TransportError):
+            providers.mark_down(failed)
+        old = failed["model"] if failed else "Qwen4-35B-A3B (local)"
+        if history and isinstance(history[0].get("content"), str):
+            history[0]["content"] = history[0]["content"].replace(json.dumps(old), json.dumps(connection["model"]), 1)
+        msg["model"] = connection["model"]
+        msg["steps"].append({"type": "notice", "backup": True, "text": providers.backup_note(failed, connection, exc)})
+        await emit("model", connection["model"])
+        await emit("steps", msg)
+        loading = on_event is not None and await providers.model_loaded(client, connection) is False
+        if loading:
+            await emit("loading", connection["model"])
+
+    loading = False
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as client:
+        if backup and not warm and providers.is_down(connection):
+            await use_backup(None)
         # On-demand servers (LM Studio) load the model on first request; show that until output arrives.
         loading = on_event is not None and connection is not None and await providers.model_loaded(client, connection) is False
         if loading:
@@ -917,6 +936,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             native_content = None
             streamed = False
             round_usage = None
+            thought = len(msg["reasoning"])
             try:
                 async for payload in providers.stream(client, connection, body, LLAMA, affinity=affinity, report_endpoint=is_helper):
                     if "_endpoint" in payload:
@@ -957,9 +977,12 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         c["function"]["name"] += fn.get("name") or ""
                         c["function"]["arguments"] += fn.get("arguments") or ""
                         tokens += 1
-            except RuntimeError as exc:
+            except (RuntimeError, httpx.TransportError) as exc:
                 # Prompt too long for the loaded context: retry with fewer tools.
                 overflow = not streamed and CONTEXT_OVERFLOW.search(str(exc))
+                if backup and not overflow and not (round_text or calls or len(msg["reasoning"]) > thought) and providers.unavailable(exc):
+                    await use_backup(exc)
+                    continue
                 if overflow:
                     providers.learn_context(connection, exc)    # so the next fit check knows the real size
                 smaller, label = _drop_tools(tools, mcp_map) if overflow else (None, None)
@@ -1006,7 +1029,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     msg["steps"].append(step)
                     started_helpers[call["id"]] = (step, asyncio.create_task(_run_helper(
                         step, args, msg, emit, settings=settings, web=web, use_mcp=use_mcp, user_id=user_id, usage_kind=usage_kind,
-                        reasoning_level=reasoning_level, connection=connection, affinity=f"{affinity or 'chat'}:{call['id']}", approve=approve)))
+                        reasoning_level=reasoning_level, connection=connection, affinity=f"{affinity or 'chat'}:{call['id']}", approve=approve, backup=backup)))
             if started_helpers:
                 asked = None
                 await emit("steps", msg)
@@ -1144,7 +1167,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
 
 
 async def _run_helper(step: dict, args: dict, parent: dict, emit, *, settings: dict, web: bool, use_mcp: bool,
-                      user_id: int | None, usage_kind: str, reasoning_level: str | None, connection: dict | None, affinity: str, approve=None) -> str:
+                      user_id: int | None, usage_kind: str, reasoning_level: str | None, connection: dict | None, affinity: str, approve=None, backup: dict | None = None) -> str:
     """One helper agent: this same loop on its own conversation. Its steps show inside its step in the parent."""
     task = step["task"].strip()
     if not task:
@@ -1164,7 +1187,7 @@ async def _run_helper(step: dict, args: dict, parent: dict, emit, *, settings: d
     try:
         result = await run_agent(history, settings={"temp": settings.get("temp", 0.7), "timezone": settings.get("timezone", "")}, web=web, think=False, use_mcp=use_mcp,
                                  budget=HELPER_TOOL_BUDGET, on_event=on_event, user_id=user_id, usage_kind=usage_kind,
-                                 reasoning_level=reasoning_level, connection=connection, affinity=affinity, is_helper=True, approve=approve)
+                                 reasoning_level=reasoning_level, connection=connection, affinity=affinity, is_helper=True, approve=approve, backup=backup)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001

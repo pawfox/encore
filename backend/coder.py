@@ -14,7 +14,7 @@ import time
 
 import httpx
 
-from . import agent, audit, browser, clock, db, devices, limits, notifications, permissions, providers, tasks, toolbox, usage
+from . import agent, audit, browser, clock, db, devices, imagegen, limits, notifications, permissions, previews, providers, tasks, toolbox, usage
 from .mcp_manager import manager as mcp
 
 MODES = ("read_only", "ask", "edits", "auto")
@@ -35,6 +35,9 @@ REPLY_RESERVE_TOKENS = 4096
 HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
 HELPER_TOOL_BUDGET = 30          # tool calls per helper
 MAX_HELPERS = 8                  # helpers one reply can start at once
+MAX_WAITING_MESSAGES = 10
+VISION_ERROR = re.compile(r"image|vision|multi-?modal|mmproj", re.I)
+_captures: set = set()
 HELPER_STEPS_SHOWN = 60
 
 
@@ -99,6 +102,8 @@ class Run:
         self.approvals: dict[str, asyncio.Future] = {}
         self.approval_apps: dict[str, tuple] = {}
         self.app_specs: list = []
+        self.inbox: list[tuple[int, dict]] = []
+        self.backup: dict | None = None
         self.saved_at = 0.0
         self.plan_calls = 0     # tool calls since the checklist was last updated
         self.last_ok = False    # whether the last tool call worked
@@ -220,13 +225,15 @@ def unsubscribe(sid: str, q):
 def init():
     """Turns can't survive a restart; mark them as interrupted."""
     for s in db.all("SELECT * FROM code_sessions WHERE status IN ('running','waiting')"):
-        msgs = s["messages"]
+        msgs, history = s["messages"], s["history"]
         if msgs and msgs[-1].get("role") == "assistant":
+            _repair_history(history)
+            _hold_messages(history, [p for p in msgs[-1].get("parts", []) if p.get("pending")])
             msgs[-1]["error"] = "Interrupted because the encore server restarted."
             for part in msgs[-1].get("parts", []):
                 if part.get("status") in ("running", "approval", "waiting"):
                     part["status"] = "error"
-        db.update("code_sessions", s["id"], status="idle", messages=msgs)
+        db.update("code_sessions", s["id"], status="idle", messages=msgs, history=history)
 
 
 # ------------------------------------------------------------------ public actions
@@ -238,7 +245,78 @@ def create(user_id: int, device_id: int, cwd: str, mode: str, options: dict) -> 
     return db.one("SELECT * FROM code_sessions WHERE id=?", sid)
 
 
-def start_turn(s: dict, prompt: str, options: dict | None = None):
+def _user_message(text: str, images: list | None, sent: float, **extra) -> dict:
+    return {"role": "user", "content": text, "_sent": sent, **({"_images": list(images)} if images else {}), **extra}
+
+
+def _add_message(history: list, text: str, images: list | None, sent: float):
+    last = history[-1] if history else None
+    if last and last.get("role") == "user" and isinstance(last.get("content"), str):
+        last["content"] += "\n\n" + text
+        if images:
+            last["_images"] = [*last.get("_images", []), *images]
+        return
+    history.append(_user_message(text, images, sent, _steer=True))
+
+
+def _hold_messages(history: list, parts: list):
+    for part in parts:
+        part.pop("pending", None)
+        part["held"] = True
+        _add_message(history, part["text"], part.get("images"), part.get("sent") or time.time())
+
+
+def _deliver(run: Run) -> bool:
+    if not run.inbox:
+        return False
+    waiting, run.inbox = run.inbox, []
+    for idx, part in waiting:
+        part.pop("pending", None)
+        _add_message(run.session["history"], part["text"], part.get("images"), part["sent"])
+        _emit(run.session["id"], {"t": "part", "i": idx, "p": run.session["messages"][idx]["parts"].index(part), "part": part})
+    _maybe_save(run, force=True)
+    return True
+
+
+def _with_images(history: list, user_id: int, show: bool = True) -> list:
+    out = []
+    for m in history:
+        names = m.get("_images")
+        if not names:
+            out.append(m)
+            continue
+        urls = [u for u in (imagegen.data_url(user_id, name) for name in names) if u] if show else []
+        text = m["content"]
+        if len(urls) < len(names):
+            text += f"\n\n[{len(names) - len(urls)} attached image(s) can't be shown to you. Say so if you need to see them.]"
+        out.append({**m, "content": [{"type": "text", "text": text}, *({"type": "image_url", "image_url": {"url": u}} for u in urls)] if urls else text})
+    return out
+
+
+def image_names(s: dict) -> list[str]:
+    return [name for m in s["messages"] for item in (m, *(m.get("parts") or [])) for name in item.get("images") or []]
+
+
+def steer(s: dict, prompt: str, images: list | None = None) -> bool:
+    run = runs.get(s["id"])
+    if not run or not run.session["messages"] or run.session["messages"][-1].get("role") != "assistant":
+        return False
+    idx = len(run.session["messages"]) - 1
+    question = next((p for p in run.session["messages"][idx]["parts"] if p.get("type") == "question" and p.get("status") == "waiting"), None)
+    if question and not images and len(prompt) <= 4000 and answer(s["id"], question["id"], prompt):
+        return True
+    if len(run.inbox) >= MAX_WAITING_MESSAGES:
+        raise ValueError("The agent hasn't read your last messages yet. Wait for it to catch up.")
+    part = {"type": "user", "id": secrets.token_hex(6), "text": prompt, "pending": True, "sent": time.time(), **({"images": images} if images else {})}
+    _part(run, idx, part)
+    run.inbox.append((idx, part))
+    _maybe_save(run, force=True)
+    if question:
+        answer(s["id"], question["id"], "See the message I just sent.")
+    return True
+
+
+def start_turn(s: dict, prompt: str, options: dict | None = None, images: list | None = None):
     if s["id"] in runs:
         raise ValueError("The agent is still working on this session. Stop it or wait for it to finish.")
     if not s.get("device_id"):
@@ -246,7 +324,7 @@ def start_turn(s: dict, prompt: str, options: dict | None = None):
     if options:
         s["options"] = {**s["options"], **options}
     run = runs[s["id"]] = Run(s)
-    run.task = asyncio.create_task(_turn(run, prompt))
+    run.task = asyncio.create_task(_turn(run, prompt, images))
     return run
 
 
@@ -339,6 +417,7 @@ def _close_request(history: list, last: dict | None):
 def _size(m: dict) -> int:
     content = m.get("content")
     size = len(content) if isinstance(content, str) else 2000
+    size += len(m.get("_images") or []) * agent.IMAGE_TOKENS * CHARS_PER_TOKEN
     size += len(m.get("reasoning_content") or "")
     return size + sum(len(c["function"].get("arguments") or "") + 40 for c in m.get("tool_calls") or [])
 
@@ -395,7 +474,7 @@ def _trim(history: list, budget: int) -> bool:
             m.pop("_anthropic_content", None)    # it holds the full arguments too
             total -= before - _size(m)
     # Still too long: drop the oldest turns whole (a turn starts at a user message), keeping the last one.
-    starts = [i for i, m in enumerate(history) if m.get("role") == "user"]
+    starts = [i for i, m in enumerate(history) if m.get("role") == "user" and not m.get("_steer")]
     cut = 0
     for start in starts[1:]:
         if total <= target:
@@ -412,7 +491,7 @@ def _trim(history: list, budget: int) -> bool:
         return True
     # Still too long: the latest request itself ran for many steps. Drop its oldest steps (a reply with the
     # tool results that answer it), keeping the request and the most recent steps.
-    start = next((i + 1 for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"), 0)
+    start = next((i + 1 for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user" and not history[i].get("_steer")), 0)
     steps, i = [], start
     while i < len(history):
         end = i + 1
@@ -427,7 +506,11 @@ def _trim(history: list, budget: int) -> bool:
         total -= sum(_size(m) for m in history[begin:end])
         drop_to = end
     if drop_to > start:
+        said = [m for m in history[start:drop_to] if m.get("_steer")]
         del history[start:drop_to]
+        if start:
+            for m in said:
+                _add_message(history[start - 1:start], m["content"], m.get("_images"), m["_sent"])
         note = "[The earlier steps of this request were removed to fit the model's context. Check the current state with tools before relying on what you did before.]"
         request = history[start - 1] if start else None
         if request and isinstance(request.get("content"), str) and not request["content"].endswith(note):
@@ -478,6 +561,8 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "concrete options and mark the one you'd pick as recommended. Don't ask what you can find out yourself.\n"
             "- The user can open HTML and SVG files you write in the working directory with the Preview button on that step; it "
             "includes the page's own CSS and script files. Don't start a server only to show them a static page.\n"
+            "- The user may write to you while you work; their message arrives between your steps. Take it into account right away, "
+            "and keep going with the original task unless they say otherwise.\n"
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."
@@ -553,7 +638,7 @@ async def warm(s: dict, options: dict | None = None) -> dict:
             return {"warmed": False, "reason": "model not loaded"}
         limit = await providers.loaded_context(client, connection) if connection else None
         _trim(history, _budget(limit, 1, system, tools, connection and connection["model"]))
-        body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"])),
+        body = {"messages": agent.with_clock([{"role": "system", "content": system}] + _with_images(history, s["user_id"]), clock.for_user(s["user_id"])),
                 "stream": True, "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                 "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
         if limits.get()["coding"] > 0:
@@ -561,11 +646,11 @@ async def warm(s: dict, options: dict | None = None) -> dict:
         return await agent.warm_cache(client, connection, body, f"code:{s['id']}", s["user_id"])
 
 
-async def _turn(run: Run, prompt: str):
+async def _turn(run: Run, prompt: str, images: list | None = None):
     s = run.session
     sid = s["id"]
     now = time.time()
-    user_msg = {"role": "user", "content": prompt, "created": now}
+    user_msg = {"role": "user", "content": prompt, "created": now, **({"images": images} if images else {})}
     msg = {"role": "assistant", "parts": [], "created": now}
     last = next((m for m in reversed(s["messages"]) if m.get("role") == "assistant"), None)
     if last and any(item["status"] != "done" for item in last.get("plan") or []):
@@ -584,7 +669,7 @@ async def _turn(run: Run, prompt: str):
         # Reasoning goes back to the model only within the request it was for (as the chat templates of
         # thinking models expect): some APIs reject it on older turns, and it would fill the context.
         m.pop("reasoning_content", None)
-    s["history"].append({"role": "user", "content": prompt, "_sent": time.time()})   # its stamp stays (agent.with_clock)
+    s["history"].append(_user_message(prompt, images, time.time()))   # its stamp stays (agent.with_clock)
     _maybe_save(run, force=True)
     failed, connection = False, None
     try:
@@ -628,11 +713,24 @@ async def _turn(run: Run, prompt: str):
             if not fut.done():
                 fut.cancel()
         _repair_history(s["history"])
+        waiting, run.inbox = [part for _, part in run.inbox], []
+        if failed or msg.get("stopped"):
+            _hold_messages(s["history"], waiting)
+            waiting = []
+        elif waiting:
+            msg["parts"] = [p for p in msg["parts"] if not any(p is part for part in waiting)]
         s["status"] = "error" if failed else "idle"
         runs.pop(sid, None)
         _save(s)
         _emit(sid, {"t": "msg", "i": idx, "m": msg})
         _emit(sid, {"t": "session", "status": s["status"]})
+    if waiting:
+        start_turn(s, "\n\n".join(part["text"] for part in waiting), images=[name for part in waiting for name in part.get("images") or []])
+        return
+    if not failed:
+        task = asyncio.create_task(previews.capture({"id": sid, "device_id": s["device_id"], "cwd": s["cwd"], "messages": list(s["messages"])}))
+        _captures.add(task)
+        task.add_done_callback(_captures.discard)
     if not subscribers.get(sid) and not msg.get("stopped"):
         summary = next((p["text"] for p in reversed(msg["parts"]) if p["type"] == "text" and p["text"].strip()), "")
         await _notify(s, "Coding task failed" if failed else "Coding task finished",
@@ -657,8 +755,30 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     started = time.perf_counter()
     repeats, commands = {}, set()
     looping, repeated, restarts, sent = False, False, 0, time.time()
+    backup = providers.backup_connection(s["user_id"], connection)
+    show_images, unseen = True, False
+
+    def use_backup(exc):
+        nonlocal connection, backup, system, shrink, overflow_retries, show_images, unseen
+        failed, connection, backup = connection, backup, None
+        run.backup = connection
+        if isinstance(exc, httpx.TransportError):
+            providers.mark_down(failed)
+        system = system.replace(json.dumps(failed["model"] if failed else "the local model"), json.dumps(connection["model"]), 1)
+        shrink, overflow_retries, show_images, unseen = 1, 0, True, False
+        for m in s["history"]:
+            m.pop("reasoning_content", None)
+        msg["model"] = connection["model"]
+        _part(run, idx, {"type": "notice", "text": providers.backup_note(failed, connection, exc)})
+        _maybe_save(run, force=True)
+
+    if backup and providers.is_down(connection):
+        use_backup(None)
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
+            if _deliver(run):
+                repeats.clear()
+                tool_budget = calls_used + limits.get()["coding"]
             apps = app_tools(opts)
             tools = tool_specs(s["mode"], bool(opts.get("web")), apps)
             run.app_specs = app_specs(s["mode"], apps)
@@ -667,7 +787,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             limit = await providers.loaded_context(client, connection) if connection else None
             if _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"])):
                 repeats.clear()     # it was told to run tools again for output that was trimmed away
-            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"]), sent), "stream": True,
+            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + _with_images(s["history"], s["user_id"], show_images), clock.for_user(s["user_id"]), sent), "stream": True,
                     "temperature": REPEAT_TEMPERATURE if repeated else 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
@@ -684,6 +804,11 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             try:
                 async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=f"code:{s['id']}"):
                     streamed = True
+                    if unseen:
+                        unseen = False
+                        if s["messages"][idx - 1].get("images") or any(p.get("images") for p in msg["parts"]):
+                            _part(run, idx, {"type": "notice", "text": f"{connection['model'] if connection else 'The model'} can't view images, so your images "
+                                                                       "were left out. Pick a model with vision and send them again."})
                     if "_native_content" in payload:
                         native = payload["_native_content"]
                     if payload.get("usage"):
@@ -718,8 +843,16 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         c["function"]["arguments"] += fn.get("arguments") or ""
                         tokens += 1
                     _maybe_save(run)
-            except RuntimeError as exc:
+            except (RuntimeError, httpx.TransportError) as exc:
                 overflow = agent.CONTEXT_OVERFLOW.search(str(exc))
+                quiet = not (round_text or round_thinking or calls)
+                if (quiet and not overflow and show_images and isinstance(exc, RuntimeError) and any(m.get("_images") for m in s["history"])
+                        and (VISION_ERROR.search(str(exc)) or getattr(exc, "status", None) in (400, 415, 422))):
+                    show_images, unseen = False, True
+                    continue
+                if backup and quiet and not overflow and providers.unavailable(exc):
+                    use_backup(exc)
+                    continue
                 if overflow and not streamed and overflow_retries < 3:
                     # Retry trimmed to the size the server named (if it named one, and it's news), else to half as much.
                     new_limit = providers.learn_context(connection, exc)
@@ -752,6 +885,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                 reply = _clean_text(round_text)
                 if reply or native:
                     s["history"].append({"role": "assistant", "content": reply, **({"_anthropic_content": native} if native else {})})
+                if run.inbox:
+                    restarts, repeated = 0, False
+                    continue
                 break
             call_list = [calls[k] for k in sorted(calls)]
             for i, c in enumerate(call_list):
@@ -1109,13 +1245,15 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
     step.update(steps=[], calls=0)
     connection = None
     try:
-        session_connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        session_connection = run.backup or providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        backup = None if run.backup else providers.backup_connection(s["user_id"], session_connection)
         # The user may run helpers on another model (say, a second machine); if it can't answer, they fall
         # back to the session's model.
         chosen = providers.helper_connection(s["user_id"])
         connection = chosen or session_connection
         can_fall_back = chosen is not None and not (
             session_connection and (chosen["id"], chosen["model"]) == (session_connection["id"], session_connection["model"]))
+        fallbacks = ([session_connection] if can_fall_back else []) + ([backup] if backup else [])
         device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"])
         if not device:
             raise RuntimeError("This session's device was removed.")
@@ -1169,11 +1307,11 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                             shrink *= 2
                         retries += 1
                         continue
-                    if can_fall_back and not text and not calls and not overflow:
+                    if fallbacks and not text and not calls and not overflow and (can_fall_back or providers.unavailable(exc)):
                         # The helper model is down or unreachable (a laptop asleep, a server stopped): carry on
                         # with the session's model.
-                        logging.info("helper model %s failed (%s); using the session's model", model_name, exc)
-                        connection, can_fall_back = session_connection, False
+                        logging.info("helper model %s failed (%s); trying the next one", model_name, exc)
+                        connection, can_fall_back = fallbacks.pop(0), False
                         model_name = connection["model"] if connection else None
                         system = helper_prompt(s, device, opts.get("snapshot"), model_name)
                         shrink, retries = 1, 0

@@ -18,6 +18,7 @@ def user_settings(user_id: int) -> dict:
     onboarded = bool(row) or bool(db.one("SELECT 1 FROM chats WHERE user_id=? LIMIT 1", user_id))
     return {"onboarded": onboarded, "default_connection_id": None, "default_model": "",
             "system_connection_id": None, "system_model": "",
+            "backup_connection_id": None, "backup_model": "",
             "helper_connection_id": None, "helper_model": "",   # coding agents' helpers; None = the session's model
             "custom": "", "temp": 0.7, "memory": True, "auto_memory": True, "display_name": "", "default_reasoning": "off",
             "default_web": True, "default_apps": True, "auto_scroll": True, "auto_preview": True, "suggestions_enabled": True, "show_metrics": True,
@@ -110,7 +111,7 @@ async def _run(tid: int):
         async with providers.model_lease(connection,scheduled=t.get("parent_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
-                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve)
+                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve, backup=providers.backup_connection(t["user_id"], connection))
         result, news, summary = runs.verdict(final["content"]) if judged else (final["content"], None, "")
         quiet = news is False and not unanswered
         db.update("tasks", tid, status="done", finished=time.time(), result=result or summary,

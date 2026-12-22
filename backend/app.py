@@ -7,7 +7,7 @@ import secrets
 import shlex
 import sqlite3
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Literal
 
 import httpx
@@ -368,6 +368,8 @@ def put_settings(data: dict, u=Depends(current_user)):
     clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
     helper = _default_model_fields({"default_connection_id": data.get("helper_connection_id"), "default_model": data.get("helper_model")}, u["id"])
     clean.update(helper_connection_id=helper["default_connection_id"], helper_model=helper["default_model"])
+    backup = _default_model_fields({"default_connection_id": data.get("backup_connection_id"), "default_model": data.get("backup_model")}, u["id"])
+    clean.update(backup_connection_id=backup["default_connection_id"] if backup["default_model"] else None, backup_model=backup["default_model"])
     db.run("INSERT INTO user_settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
            u["id"], clean)
     if (timezone or "") != (previous.get("timezone") or ""):
@@ -602,7 +604,7 @@ def get_image(name: str, u=Depends(current_user)):
     path = imagegen.path_for(u["id"], name)
     if not path:
         raise HTTPException(404, "Image not found")
-    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
+    return FileResponse(path, media_type=imagegen.media_type(name), headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 # ======================================================================= memory
@@ -984,9 +986,6 @@ async def chat(s: Send, u=Depends(current_user)):
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
     if connection is None and not model_manager.desired_loaded:
         raise HTTPException(400, "Choose a model to chat with.")
-    import base64
-    import binascii
-    import re
     if s.incognito and s.chat_id:
         raise HTTPException(400, "Incognito chats cannot reference saved chats")
     if s.chat_id and s.chat_id in live_replies:
@@ -1000,14 +999,10 @@ async def chat(s: Send, u=Depends(current_user)):
         if sum(len(m["content"]) for m in private_messages) > 100000 or sum(len(image) for m in private_messages for image in m["images"]) > 56000000:
             raise HTTPException(400, "This incognito conversation is too large. Start a new chat.")
     for image in s.images + [image for message in private_messages for image in message["images"]]:
-        if len(image) > 7_000_000 or not re.fullmatch(r"data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+", image):
-            raise HTTPException(400, "Invalid image attachment")
         try:
-            raw = base64.b64decode(image.split(",", 1)[1], validate=True)
-        except (ValueError, binascii.Error):
-            raise HTTPException(400, "Invalid image attachment")
-        if len(raw) > 5 * 1024 * 1024:
-            raise HTTPException(400, "Each image must be 5 MB or smaller")
+            imagegen.read_upload(image)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     documents = _prepare_documents([d.model_dump() for d in s.documents])
     for message in private_messages:
         if message.get("documents"):
@@ -1069,6 +1064,9 @@ async def chat(s: Send, u=Depends(current_user)):
             await queue.put({"t": "loading", "model": payload})
         elif kind == "loaded":
             await queue.put({"t": "loaded"})
+        elif kind == "model":
+            partial["model"] = payload
+            await queue.put({"t": "model", "v": payload})
         elif kind == "context":
             partial["context"] = payload
             await queue.put({"t": "context", "v": payload})
@@ -1096,7 +1094,8 @@ async def chat(s: Send, u=Depends(current_user)):
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
-                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask, approve=approve)
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask, approve=approve,
+                                              backup=None if s.incognito else providers.backup_connection(u["id"], connection))
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise
@@ -1868,12 +1867,14 @@ class CodeOptions(BaseModel):
 class NewCodeSession(CodeOptions):
     device_id: int
     cwd: str = Field(default="", max_length=4000)
-    prompt: str = Field(min_length=1, max_length=50000)
+    prompt: str = Field(default="", max_length=50000)
+    images: list[str] = Field(default_factory=list, max_length=4)
     mode: Literal["read_only", "ask", "edits", "auto"] = "edits"
 
 
 class CodeMessage(CodeOptions):
-    prompt: str = Field(min_length=1, max_length=50000)
+    prompt: str = Field(default="", max_length=50000)
+    images: list[str] = Field(default_factory=list, max_length=4)
 
 
 class CodePatch(BaseModel):
@@ -1897,6 +1898,22 @@ def _code_options(o: CodeOptions, user_id: int) -> dict:
         raise HTTPException(400, "Choose a model for the coding agent.")
     return {"connection_id": o.connection_id, "model": connection["model"] if connection else None,
             "reasoning_level": o.reasoning_level, "web": o.web, "mcp": o.mcp}
+
+
+@contextmanager
+def _code_message(data, user_id: int):
+    prompt = data.prompt.strip() or ("Look at the attached image." if data.images else "")
+    if not prompt:
+        raise HTTPException(400, "Write a message first")
+    try:
+        names = imagegen.save_uploads(user_id, data.images)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        yield prompt, names
+    except Exception:
+        imagegen.remove(user_id, names)
+        raise
 
 
 def _code_session(sid: str, u):
@@ -1926,8 +1943,9 @@ async def new_code_session(data: NewCodeSession, u=Depends(current_user)):
         if not res["ok"]:
             raise HTTPException(400, res["output"].removeprefix("Error: "))
         cwd = res["display"]["browse"]["path"]
-    s = coder.create(u["id"], device["id"], cwd, data.mode, options)
-    coder.start_turn(s, data.prompt)
+    with _code_message(data, u["id"]) as (prompt, images):
+        s = coder.create(u["id"], device["id"], cwd, data.mode, options)
+        coder.start_turn(s, prompt, images=images)
     return {"id": s["id"]}
 
 
@@ -1942,18 +1960,29 @@ async def preview_code_file(sid: str, path: str, u=Depends(current_user)):
     if not s["device_id"]:
         raise HTTPException(400, "This session's device was removed")
     try:
-        return await previews.build(s["device_id"], s["cwd"], path[:4000])
+        return previews.remember(sid, await previews.build(s["device_id"], s["cwd"], path[:4000]))
     except (devices.DeviceOffline, TimeoutError) as exc:
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.get("/api/code/sessions/{sid}/preview/{version}")
+def saved_code_preview(sid: str, version: int, u=Depends(current_user)):
+    _code_session(sid, u)
+    page = previews.saved(sid, version)
+    if not page:
+        raise HTTPException(404, "That version is no longer saved")
+    return page
+
+
 @app.post("/api/code/sessions/{sid}/messages")
 async def code_message(sid: str, data: CodeMessage, u=Depends(current_user)):
     s = _code_session(sid, u)
     try:
-        coder.start_turn(s, data.prompt, _code_options(data, u["id"]))
+        with _code_message(data, u["id"]) as (prompt, images):
+            if not coder.steer(s, prompt, images):
+                coder.start_turn(s, prompt, _code_options(data, u["id"]), images)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True}
@@ -2000,8 +2029,9 @@ async def answer_code_question(sid: str, d: CodeAnswer, u=Depends(current_user))
 
 @app.delete("/api/code/sessions/{sid}")
 async def delete_code_session(sid: str, u=Depends(current_user)):
-    _code_session(sid, u)
+    s = _code_session(sid, u)
     coder.stop(sid)
+    imagegen.remove(u["id"], coder.image_names(s))
     db.run("DELETE FROM code_sessions WHERE id=? AND user_id=?", sid, u["id"])
     return {"ok": True}
 

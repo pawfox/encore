@@ -197,6 +197,12 @@
   <aside id="previewPane" aria-label="Preview" hidden>
     <div class="bp-bar">
       <span class="pv-title" id="pvTitle">Preview</span>
+      <span class="pv-versions" id="pvVersions" hidden>
+        <button class="icon-btn" id="pvOlder" title="Older version" aria-label="Older version"><svg class="i"><use href="#i-back"/></svg></button>
+        <span id="pvCount" role="status"></span>
+        <button class="icon-btn pv-newer" id="pvNewer" title="Newer version" aria-label="Newer version"><svg class="i"><use href="#i-back"/></svg></button>
+      </span>
+      <button class="icon-btn" id="pvSave" title="Download" aria-label="Download this page"><svg class="i"><use href="#i-down"/></svg></button>
       <button class="icon-btn" id="pvReload" title="Restart" aria-label="Restart the preview"><svg class="i"><use href="#i-redo"/></svg></button>
       <button class="icon-btn" id="pvHide" title="Close" aria-label="Close the preview"><svg class="i"><use href="#i-x"/></svg></button>
     </div>
