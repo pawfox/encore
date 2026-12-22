@@ -105,7 +105,7 @@ async def _run(tid: int):
         return decision
 
     try:
-        connection = providers.get(opts.get("connection_id"),t["user_id"],opts.get("model"))
+        connection = providers.get_or_default(opts.get("connection_id"),t["user_id"],opts.get("model"))
         if connection:
             history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=tool_budget,memories=memories_for(t["user_id"],settings),model_name=connection["model"],images=agent.image_tools(settings,t["user_id"]),use_browser=agent.browser_offered(opts["web"],t["user_id"],"task"))
         async with providers.model_lease(connection,scheduled=t.get("parent_id") is not None):

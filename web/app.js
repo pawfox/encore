@@ -1220,8 +1220,8 @@ function applyDefaultModel() {
   if (id != null && S.connections.some(c => c.id === id)) { S.connectionId = id; S.modelName = S.settings.default_model || null; }
   else if (S.connectionId === null && S.connections.length) { S.connectionId = S.connections[0].id; S.modelName = null; }
   renderModelMenu(); updateComposer();
-  // No saved default: remember this pick.
-  ensureModelPicked().then(ok => { if (ok && S.settings.default_connection_id == null) saveDefaultModel(); });
+  // No saved default, or its connection was removed: remember this pick.
+  ensureModelPicked().then(ok => { if (ok && (S.settings.default_connection_id == null || connectionRemoved(S.settings.default_connection_id))) saveDefaultModel(); });
 }
 function saveDefaultModel() {
   if (S.connectionId === null || !S.modelName) return;
@@ -2073,10 +2073,13 @@ function optionToggles(o) {
     <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
     <label class="form-reasoning"><span>Reasoning <output data-reasoning-name>${REASONING_NAMES[index]}</output></span><input data-reasoning type="range" min="0" max="3" step="1" value="${index}" aria-label="Reasoning level" aria-valuetext="${REASONING_NAMES[index]}"></label>`;
 }
+function connectionRemoved(id) { return id != null && S.connections.length > 0 && !S.connections.some(c => c.id === id); }
 // <option>s grouped by connection, a pool once; values are "local" or JSON [connectionId, model].
 function modelSelectOptions(o) {
   const picked = S.connections.find(c => c.id === o.connection_id);
-  return (localAvailable() || o.connection_id == null ? `<option value="local" ${o.connection_id == null ? "selected" : ""}>${localAvailable() ? "Qwen4 (local)" : "Choose a model"}</option>` : "") + pickerConnections().map(first => {
+  // Without this, the browser would show the first model as if it were the saved one.
+  const removed = connectionRemoved(o.connection_id) ? `<option value="removed" selected disabled>Removed · pick a model</option>` : "";
+  return removed + (localAvailable() || o.connection_id == null ? `<option value="local" ${o.connection_id == null ? "selected" : ""}>${localAvailable() ? "Qwen4 (local)" : "Choose a model"}</option>` : "") + pickerConnections().map(first => {
     // A pooled pick stays under its pool's group, whichever member was saved.
     const c = picked && poolKey(picked) === poolKey(first) ? picked : first;
     const members = poolMembers(c);
@@ -2171,7 +2174,7 @@ function recurringCard(t) {
   return `<div class="card" data-id="${t.id}"><div class="row">
     <button class="switch ${t.enabled ? "on" : ""}" data-a="toggle" title="${t.enabled ? "Pause" : "Resume"}"></button>
     <div class="grow"><div class="ttl">${esc(t.title)}</div>
-      <div class="meta">${esc(describeSchedule(t))}${t.enabled && t.next_run ? ` · next ${fmtTime(t.next_run)}` : t.enabled ? "" : " · paused"}${t.last_run ? ` · last run ${ago(t.last_run)}` : ""}${t.options?.notify === "changes" ? " · notifies when something's new" : t.options?.notify === "never" ? " · never notifies" : ""}</div></div>
+      <div class="meta">${esc(describeSchedule(t))}${t.enabled && t.next_run ? ` · next ${fmtTime(t.next_run)}` : t.enabled ? "" : " · paused"}${t.last_run ? ` · last run ${ago(t.last_run)}` : ""}${connectionRemoved(t.options?.connection_id) ? " · its model was removed, so it uses your default" : ""}${t.options?.notify === "changes" ? " · notifies when something's new" : t.options?.notify === "never" ? " · never notifies" : ""}</div></div>
     <button class="icon-btn" data-a="run" title="Run now">${icon("play")}</button>
     <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
     <button class="icon-btn" data-a="del" title="Delete">${icon("trash")}</button>

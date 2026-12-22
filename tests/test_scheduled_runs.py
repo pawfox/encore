@@ -68,6 +68,43 @@ class ScheduledRunTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((prompt, row["result"], row["seen"], row["quiet"]), ("Check the logs", "Second\nNOTIFY: no | x", 0, 0))
         notified.assert_awaited_once()
 
+    def connection(self, cid, model=""):
+        db.run("INSERT INTO model_connections(id,user_id,name,kind,base_url,model) VALUES(?,1,'PC','openai','http://pc:1/v1',?)", cid, model)
+
+    async def test_a_removed_connection_falls_back_to_the_default_model(self):
+        parent = self.schedule(connection_id=7, model="old")
+        row, _, _ = await self.run_with_model(parent)
+        self.assertEqual(row["status"], "error")
+        self.assertIn("no default model", row["error"])
+        self.connection(8)
+        db.run("INSERT INTO user_settings(user_id,data) VALUES(1,?)", {"default_connection_id": 8, "default_model": "new"})
+        row, used, _ = await self.run_with_model(parent)
+        self.assertEqual((row["status"], used["id"], used["model"]), ("done", 8, "new"))
+        self.connection(7)
+        row, used, _ = await self.run_with_model(parent)
+        self.assertEqual((used["id"], used["model"]), (7, "old"))       # a connection that exists is never swapped
+
+    async def run_with_model(self, parent):
+        tid = tasks.create_task(1, "Check", "Logs", db.one("SELECT options FROM tasks WHERE id=?", parent)["options"], parent_id=parent)
+        used = []
+
+        async def run_agent(history, **kwargs):
+            used.append(kwargs["connection"])
+            return {"content": "ok", "steps": []}
+        with patch.object(tasks.agent, "run_agent", run_agent), patch.object(tasks.providers, "model_lease", lambda *a, **k: lease()), \
+                patch.object(tasks.notifications, "task_finished", AsyncMock()):
+            await tasks._run(tid)
+        return db.one("SELECT * FROM tasks WHERE id=?", tid), used[0] if used else None, tid
+
+    def test_a_task_with_a_removed_connection_can_still_be_paused(self):
+        parent, user = self.schedule(connection_id=7, model="old"), {"id": 1}
+        task = {"prompt": "Check", "kind": "daily", "spec": {"time": "08:00"}, "enabled": False, "model": "old"}
+        mod.task_edit(parent, mod.NewTask(**task, connection_id=7), user)
+        row = db.one("SELECT * FROM tasks WHERE id=?", parent)
+        self.assertEqual((row["enabled"], row["options"]["connection_id"], row["options"]["model"]), (0, 7, "old"))
+        with self.assertRaises(mod.HTTPException):
+            mod.task_edit(parent, mod.NewTask(**task, connection_id=9), user)
+
     async def test_only_news_is_sent(self):
         parent = self.schedule(remember=True, notify="changes")
         row, prompt, notified = await self.run_once(parent, "3 errors")

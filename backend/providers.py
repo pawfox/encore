@@ -189,6 +189,20 @@ def get(connection_id, user_id, model=None, *, need_model=True):
     return row | {"api_key": provider_keys.decrypt(row["key_cipher"]), "model": model}
 
 
+def get_or_default(connection_id, user_id, model=None):
+    """get(), but the user's default model when the saved connection was removed, so a schedule keeps working."""
+    if connection_id is None or find(connection_id, user_id):
+        return get(connection_id, user_id, model)
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    cid, default = data.get("default_connection_id"), data.get("default_model")
+    if cid is not None and default and find(cid, user_id):
+        logging.warning("model connection %s was removed; using the default model %s", connection_id, default)
+        return get(cid, user_id, default)
+    raise ValueError("The model connection this used was removed, and there's no default model to use instead. "
+                     "Choose a default model in Settings, or edit this and pick another model.")
+
+
 def describe_error(exc, connection):
     """A message for a failed request to the model server that says which server it was and what to check."""
     if connection:

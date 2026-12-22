@@ -1493,7 +1493,10 @@ def task_edit(tid: int, t: NewTask, u=Depends(current_user)):
         raise HTTPException(400, "Only recurring tasks can be edited.")
     if not t.kind:
         raise HTTPException(400, "A recurring task needs a schedule.")
-    try:connection = providers.get(t.connection_id,u["id"],t.model)
+    # Pausing or renaming a task still works after its connection was removed; runs then use the default model.
+    removed = (t.connection_id is not None and t.connection_id == row["options"].get("connection_id")
+               and not providers.find(t.connection_id, u["id"]))
+    try:connection = {"model": t.model} if removed else providers.get(t.connection_id,u["id"],t.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
     tz = clock.zone(tasks.user_settings(u["id"]))
     try:tasks.validate_schedule(t.kind, t.spec, tz)
