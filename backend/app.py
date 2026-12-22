@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, audit, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, approvals, audit, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -533,7 +533,8 @@ async def health(u=Depends(current_user)):
     running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
     mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
     return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
-            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"])}
+            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"]),
+            "approvals": approvals.list_for(u["id"])}
 
 
 @app.get("/api/about")
@@ -910,6 +911,9 @@ async def chat(s: Send, u=Depends(current_user)):
         finally:
             chat_questions.pop(step["id"], None)
 
+    async def approve(step, conn, tool):
+        return await approvals.request(u["id"], step, conn, tool, title=c["title"], path=f"/#c/{c['id']}", notify=not live.subs)
+
     async def work():
         try:
             async with providers.model_lease(connection):
@@ -918,7 +922,7 @@ async def chat(s: Send, u=Depends(current_user)):
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
-                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask)
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask, approve=approve)
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise
@@ -1171,6 +1175,35 @@ async def incognito_chat(s: Send, u=Depends(current_user)):
     return await chat(s, u)
 
 
+class ApprovalDecision(BaseModel):
+    approve: bool
+    always: bool = False
+    note: str = Field(default="", max_length=2000)
+
+
+@app.post("/api/approvals/{aid}/decide")
+async def decide_approval(aid: str, d: ApprovalDecision, u=Depends(current_user)):
+    entry = approvals.find(u["id"], aid)
+    if not entry:
+        raise HTTPException(409, "That action is no longer waiting for approval")
+    if d.approve and d.always:
+        if not u["is_admin"]:
+            raise HTTPException(403, "Only admins can always allow a tool")
+        mcp.set_permission(entry.server_id, entry.tool, "allow")
+        audit.log(u["id"], "App tool always allowed", f"{entry.server}: {entry.tool}")
+    approvals.settle(entry, d.approve, d.note)
+    return {"ok": True}
+
+
+@app.post("/api/approvals/{aid}/answer")
+async def answer_approval(aid: str, token: str, approve: bool):
+    entry = approvals.find_with_token(aid, token)
+    if not entry:
+        raise HTTPException(404, "That action is no longer waiting for approval")
+    approvals.settle(entry, approve)
+    return {"ok": True}
+
+
 # ======================================================================= tasks
 class NewTask(BaseModel):
     connection_id: int | None = Field(default=None, gt=0)
@@ -1197,7 +1230,9 @@ def _task(tid: int, u):
 def list_tasks(u=Depends(current_user)):
     rows = db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NOT NULL ORDER BY id DESC", u["id"])
     rows += db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NULL ORDER BY id DESC LIMIT 300", u["id"])
+    waiting = {a["path"] for a in approvals.list_for(u["id"])}
     for r in rows:
+        r["waiting"] = f"/#task/{r['id']}" in waiting
         if r["id"] in tasks.live:
             r["progress"] = len(tasks.live[r["id"]]["steps"])
     return rows
@@ -1361,6 +1396,21 @@ async def edit_mcp(sid: int, m: McpIn, _=Depends(admin_user)):
     db.update("mcp_servers", sid, **_mcp_fields(m))
     await mcp.reload(sid)
     return _mcp_out(db.one("SELECT * FROM mcp_servers WHERE id=?", sid), True)
+
+
+class McpPermission(BaseModel):
+    tool: str = Field(min_length=1, max_length=200)
+    mode: Literal["auto", "allow", "ask", "block"]
+
+
+@app.put("/api/mcp/{sid}/permissions")
+async def set_mcp_permission(sid: int, p: McpPermission, u=Depends(admin_user)):
+    row = db.one("SELECT * FROM mcp_servers WHERE id=?", sid)
+    if not row:
+        raise HTTPException(404, "Not found")
+    mcp.set_permission(sid, p.tool, p.mode)
+    audit.log(u["id"], "App tool permission changed", f"{row['name']}: {p.tool} → {p.mode}")
+    return {"ok": True}
 
 
 @app.post("/api/mcp/{sid}/restart")
@@ -1737,7 +1787,7 @@ async def stop_code_session(sid: str, u=Depends(current_user)):
 @app.post("/api/code/sessions/{sid}/decide")
 async def decide_code_step(sid: str, d: CodeDecision, u=Depends(current_user)):
     _code_session(sid, u)
-    if not coder.decide(sid, d.step, d.approve, d.always, d.note):
+    if not coder.decide(sid, d.step, d.approve, d.always, d.note, admin=bool(u["is_admin"])):
         raise HTTPException(409, "That step is no longer waiting for approval")
     return {"ok": True}
 

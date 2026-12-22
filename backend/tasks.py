@@ -4,7 +4,7 @@ import json
 import time
 from datetime import datetime, timedelta
 
-from . import agent, clock, db, limits, memory, notifications, providers
+from . import agent, approvals, clock, db, limits, memory, notifications, providers
 from .model_manager import manager as model_manager
 
 live: dict[int, dict] = {}          # task id -> in-progress message
@@ -90,6 +90,17 @@ async def _run(tid: int):
             last_save = time.time()
             db.update("tasks", tid, steps=msg["steps"])
 
+    unanswered = False
+
+    async def approve(step, conn, tool):
+        nonlocal unanswered
+        if unanswered:
+            return {"approve": False, "expired": True}
+        decision = await approvals.request(t["user_id"], step, conn, tool, title=t["title"], path=f"/#task/{tid}",
+                                           notify=True, timeout=approvals.TASK_WAIT_SECONDS)
+        unanswered = unanswered or decision["expired"]
+        return decision
+
     try:
         connection = providers.get(opts.get("connection_id"),t["user_id"],opts.get("model"))
         if connection:
@@ -97,7 +108,7 @@ async def _run(tid: int):
         async with providers.model_lease(connection,scheduled=t.get("parent_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
-                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True)
+                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve)
         db.update("tasks", tid, status="done", finished=time.time(), result=final["content"],
                   reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"), seen=0)
     except asyncio.CancelledError:

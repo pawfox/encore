@@ -11,7 +11,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
-from . import db
+from . import db, permissions
 
 MAX_RESULT_CHARS = 8000
 
@@ -110,7 +110,7 @@ class Connection:
 
     def info(self):
         return {"status": self.status, "error": self.error,
-                "tools": [{"name": t.name, "description": (t.description or "")[:300]} for t in self.tools]}
+                "tools": [{"name": t.name, "description": (t.description or "")[:300], **permissions.summary(self, t)} for t in self.tools]}
 
 
 class Group:
@@ -161,6 +161,17 @@ class Manager:
         conn = self.conns.get(server_id)
         return conn.info() if conn else {"status": "disabled", "error": None, "tools": []}
 
+    def set_permission(self, server_id: int | None, tool: str, mode: str):
+        row = db.one("SELECT permissions FROM mcp_servers WHERE id=?", server_id)
+        if not row:
+            return
+        chosen = {k: v for k, v in (row["permissions"] or {}).items() if k != tool}
+        if mode in permissions.MODES:
+            chosen[tool] = mode
+        db.update("mcp_servers", server_id, permissions=chosen)
+        if server_id in self.conns:
+            self.conns[server_id].cfg["permissions"] = chosen
+
     # ---- exposed to the agent
     @staticmethod
     def _schema(t):
@@ -181,13 +192,16 @@ class Manager:
         for conns in groups.values():
             target = conns[0] if len(conns) == 1 else Group(conns)
             for t in conns[0].tools:
+                usable = [c.cfg["name"] for c in conns if permissions.override(c, t.name) != "block"]
+                if not usable:
+                    continue
                 prefix = target.prefix if isinstance(target, Group) else _slug(target.cfg["name"])
                 name = f"{prefix}__{_slug(t.name)}"[:64]
                 mapping[name] = (target, t.name)
                 params = self._schema(t)
                 if isinstance(target, Group):
                     params = {**params, "type": "object",
-                              "properties": {"server": {"type": "string", "enum": list(target.by_name),
+                              "properties": {"server": {"type": "string", "enum": usable,
                                                         "description": "Which server to use"}, **(params.get("properties") or {})},
                               "required": ["server", *[r for r in params.get("required") or [] if r != "server"]]}
                 specs.append({"type": "function", "function": {

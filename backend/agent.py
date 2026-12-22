@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from . import browser, clock, imagegen, memory, webtools, usage, reminders, providers
+from . import browser, clock, imagegen, memory, permissions, toolbox, webtools, usage, reminders, providers
 from .mcp_manager import manager as mcp
 
 LLAMA = "http://127.0.0.1:8081"
@@ -283,7 +283,12 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
     if use_browser:
         s += "\n" + browser.PROMPT
     if mcp_on:
-        s += "\n\nYou also have tools from connected apps (MCP servers); use them when the request needs them."
+        s += ("\n\nYou also have tools from connected apps (MCP servers); use them when the request needs them. Most run right "
+              "away. Ones that delete, interrupt or send something wait for the user's approval, which encore asks for when you "
+              "make the call, so don't ask for it in your reply first. If one is declined or blocked, don't try to get the same "
+              "effect another way.")
+        if task_mode:
+            s += " If an action isn't approved in time, carry on without it and say in the result what was left undone."
     if images:
         s += ("\n\nYou can create images with generate_image when the user asks for a picture, drawing, photo or similar. "
               "Write a detailed English prompt (subject, setting, style, lighting, composition). The image appears under "
@@ -330,9 +335,13 @@ def _duration(seconds):
     return f"{int(seconds // 3600)}h {int(seconds % 3600 // 60):02d}m"
 
 
+def _is_app(tool, mcp_map) -> bool:
+    return tool["function"]["name"] in mcp_map or tool["function"]["name"] in toolbox.NAMES
+
+
 def _drop_tools(tools, mcp_map):
     """Next smaller tool set after a context overflow (MCP first, then all), or None."""
-    without_apps = [t for t in tools if t["function"]["name"] not in mcp_map]
+    without_apps = [t for t in tools if not _is_app(t, mcp_map)]
     if len(without_apps) < len(tools):
         return without_apps, "Apps were"
     return ([], "Tools were") if tools else (None, None)
@@ -594,7 +603,7 @@ async def _fit_context(client, connection, history, body, tools, mcp_map, msg, e
 
     exact = await exact_prompt_tokens(client, connection, body)
     count = exact if exact else estimate_tokens(history, body.get("tools"))
-    for label, keep in (("Apps were", lambda t: t["function"]["name"] not in mcp_map), ("Tools were", lambda t: False)):
+    for label, keep in (("Apps were", lambda t: not _is_app(t, mcp_map)), ("Tools were", lambda t: False)):
         if count <= room or not body.get("tools"):
             break
         smaller = [t for t in tools if keep(t)]
@@ -624,8 +633,41 @@ def _trim_context(history: list):
             m["content"] = "[older tool output removed to save space]"
 
 
+async def authorize(conn, tool: str, args: dict, step: dict, approve=None, changed=None) -> str | None:
+    mode, reason = permissions.decide(conn, tool, args)
+    if mode == "allow":
+        return None
+    if mode == "block":
+        step["error"] = "Blocked in Settings → Connectors"
+        return "Error: the user has blocked this tool. Don't try to do the same thing another way."
+    if approve is None:
+        step["error"] = "Needs your approval, which isn't possible here"
+        return "Error: this action needs the user's approval, which isn't possible here. It was not run."
+    step.update(id=secrets.token_urlsafe(12), status="approval", reason=reason)
+    if changed:
+        await changed()
+    try:
+        decision = await approve(step, conn, tool)
+    except BaseException:
+        step["status"] = "stopped"
+        raise
+    if decision["approve"]:
+        step["status"] = "approved"
+        if changed:
+            await changed()
+        return None
+    if decision.get("expired"):
+        step["status"] = "expired"
+        return "Not run: this action needs the user's approval and nobody answered in time. Carry on without it."
+    note = decision.get("note")
+    step.update(status="denied", **({"note": note} if note else {}))
+    return "Not run: the user declined this action." + (f" Their note: {note}" if note else
+                                                        " Don't retry it or work around it; continue without it or ask what they'd prefer.")
+
+
 async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: int | None = None,
-                    settings: dict | None = None, connection: dict | None = None, images: dict | None = None) -> str:
+                    settings: dict | None = None, connection: dict | None = None, images: dict | None = None,
+                    approve=None, changed=None) -> str:
     if name in {"create_reminder", "list_reminders", "cancel_reminder"}:
         step.update(type="reminder", action=name)
         if user_id is None:
@@ -708,6 +750,9 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
             step.update(type="mcp", tool=tool, error=args[7:])
             return args
         step.update(type="mcp", server=conn.cfg["name"], tool=tool, args=args)
+        refused = await authorize(conn, tool, args, step, approve, changed)
+        if refused:
+            return refused
         out = await mcp.call(conn, tool, args)
         step["preview"] = out[:400]
         if out.startswith("Error:"):
@@ -786,7 +831,7 @@ def thinking_options(think=False, reasoning_level=None):
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
                     helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False,
-                    extra_tools: dict | None = None) -> dict:
+                    extra_tools: dict | None = None, approve=None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
     extra_tools: {name: (spec, handler[, free])} the caller adds; `await handler(args, step)` returns the result text.
@@ -804,14 +849,14 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     """
     msg = {"role": "assistant", "content": "", "reasoning": "", "steps": []}
     emit = on_event or (lambda *a: asyncio.sleep(0))
-    tools, mcp_map = [], {}
+    tools, mcp_map, app_specs, finds = [], {}, [], 0
     if web:
         tools += WEB_TOOLS
     if browser_offered(web, user_id, usage_kind, is_helper):
         tools.append(browser.TOOL)
     if use_mcp:
-        specs, mcp_map = mcp.tool_specs()
-        tools += specs
+        app_specs, mcp_map = mcp.tool_specs()
+        tools += toolbox.pack(app_specs)
     if user_id is not None and usage_kind == "chat" and not is_helper:
         tools += REMINDER_TOOLS
     if use_memory and user_id is not None:
@@ -956,7 +1001,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     msg["steps"].append(step)
                     started_helpers[call["id"]] = (step, asyncio.create_task(_run_helper(
                         step, args, msg, emit, settings=settings, web=web, use_mcp=use_mcp, user_id=user_id, usage_kind=usage_kind,
-                        reasoning_level=reasoning_level, connection=connection, affinity=f"{affinity or 'chat'}:{call['id']}")))
+                        reasoning_level=reasoning_level, connection=connection, affinity=f"{affinity or 'chat'}:{call['id']}", approve=approve)))
             if started_helpers:
                 asked = None
                 await emit("steps", msg)
@@ -1000,6 +1045,19 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                                 result = answer_text(step)
                         history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
                         continue
+                    if name == toolbox.FIND and name in allowed_tool_names:
+                        try:
+                            args = json.loads(call["function"]["arguments"] or "{}")
+                        except ValueError:
+                            args = {}
+                        query = str(args.get("query") or "")[:300] if isinstance(args, dict) else ""
+                        finds += 1
+                        if finds > toolbox.FREE_FINDS:
+                            calls_used += 1
+                        msg["steps"].append({"type": "tools", "query": query})
+                        await emit("steps", msg)
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content": toolbox.find(app_specs, query)})
+                        continue
                     is_memory = name in MEMORY_TOOL_NAMES and name in allowed_tool_names
                     # Browser actions have their own limit: a few clicks through a site would use up a chat's budget.
                     is_browser = name == "browser" and name in allowed_tool_names
@@ -1019,12 +1077,18 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         args = json.loads(call["function"]["arguments"] or "{}")
                     except ValueError:
                         args = {}
+                    problem, by_lookup = None, toolbox.CALL in allowed_tool_names
+                    if name == toolbox.CALL and by_lookup:
+                        name, args, problem = toolbox.unwrap(args, app_specs)
                     step = {"pending": True}
                     if is_browser:
                         step.update(type="browser", label=browser.describe(user_id, args))
                     msg["steps"].append(step)
                     await emit("steps", msg)
-                    if name not in allowed_tool_names:
+                    if problem:
+                        step.update(type="mcp", server="encore", tool=name or toolbox.CALL, error=problem.removeprefix("Error: ")[:300])
+                        result = problem
+                    elif name not in allowed_tool_names and not (by_lookup and name in mcp_map):
                         step.update(type="mcp", server="encore", tool=name, error="Tool unavailable in this conversation")
                         result = "Error: tool unavailable in this conversation"
                     elif name in extra_tools:
@@ -1034,7 +1098,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                             step["error"] = str(exc)[:300] or type(exc).__name__
                             result = f"Error: {step['error']}"
                     else:
-                        result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection, images)
+                        result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection, images,
+                                                 approve=approve, changed=lambda: emit("steps", msg))
                     step.pop("pending", None)
                     await emit("steps", msg)
                     plan_calls += 1
@@ -1074,7 +1139,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
 
 
 async def _run_helper(step: dict, args: dict, parent: dict, emit, *, settings: dict, web: bool, use_mcp: bool,
-                      user_id: int | None, usage_kind: str, reasoning_level: str | None, connection: dict | None, affinity: str) -> str:
+                      user_id: int | None, usage_kind: str, reasoning_level: str | None, connection: dict | None, affinity: str, approve=None) -> str:
     """One helper agent: this same loop on its own conversation. Its steps show inside its step in the parent."""
     task = step["task"].strip()
     if not task:
@@ -1094,7 +1159,7 @@ async def _run_helper(step: dict, args: dict, parent: dict, emit, *, settings: d
     try:
         result = await run_agent(history, settings={"temp": settings.get("temp", 0.7), "timezone": settings.get("timezone", "")}, web=web, think=False, use_mcp=use_mcp,
                                  budget=HELPER_TOOL_BUDGET, on_event=on_event, user_id=user_id, usage_kind=usage_kind,
-                                 reasoning_level=reasoning_level, connection=connection, affinity=affinity, is_helper=True)
+                                 reasoning_level=reasoning_level, connection=connection, affinity=affinity, is_helper=True, approve=approve)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001

@@ -874,6 +874,25 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   background: color-mix(in srgb, var(--amber) 8%, transparent); }
 .approve-bar strong { font-weight: 500; }
 .approve-bar .field { flex: 1; min-width: 160px; padding: 6px 10px; border-radius: 10px; font-size: 13.5px; }
+.ap-slot { display: grid; gap: 10px; }
+.ap-slot:not(:empty) { margin-bottom: 12px; }
+.ap-head { display: flex; gap: 9px; align-items: flex-start; padding: 10px 12px; }
+.ap-head svg.i { width: 16px; height: 16px; margin-top: 2px; color: var(--amber); flex-shrink: 0; }
+.ap-head strong { font-weight: 600; overflow-wrap: anywhere; }
+.ap-head code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+.ap-slot .cstep pre.term { border-top: 1px solid var(--border); max-height: 260px; }
+.tool-perms { margin-top: 8px; font-size: 13px; }
+.tool-perms summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; color: var(--muted); user-select: none; }
+.tool-perms summary::-webkit-details-marker { display: none; }
+.tool-perms summary .chev { width: 14px; height: 14px; transition: transform .15s; }
+.tool-perms[open] summary .chev { transform: rotate(90deg); }
+.tool-perms > .field { margin-top: 8px; padding: 6px 10px; font-size: 13px; }
+.perm-list { margin-top: 8px; max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.perm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; }
+.perm-row[hidden] { display: none; }
+.perm-row + .perm-row { border-top: 1px solid var(--border); }
+.perm-row > span { min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+.perm-row select.field { width: auto; flex: none; padding: 4px 8px; font-size: 12.5px; }
 .cs-composer { position: sticky; bottom: 0; background: var(--bg); padding: 8px 0 16px; margin-top: 8px; }
 /* Input row: textarea + model picker, styled as the top half of the chat composer's panel. */
 .cs-composer .composer-input-row { background: var(--panel); border: 1px solid var(--border); border-radius: 18px 18px 0 0; border-bottom: 0; padding: 14px 16px 8px; align-items: flex-start; }

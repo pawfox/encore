@@ -14,7 +14,7 @@ import time
 
 import httpx
 
-from . import agent, browser, clock, db, devices, limits, notifications, providers, tasks, usage
+from . import agent, audit, browser, clock, db, devices, limits, notifications, permissions, providers, tasks, toolbox, usage
 from .mcp_manager import manager as mcp
 
 MODES = ("read_only", "ask", "edits", "auto")
@@ -97,17 +97,29 @@ class Run:
         self.session = session
         self.task: asyncio.Task | None = None
         self.approvals: dict[str, asyncio.Future] = {}
+        self.approval_apps: dict[str, tuple] = {}
+        self.app_specs: list = []
         self.saved_at = 0.0
         self.plan_calls = 0     # tool calls since the checklist was last updated
         self.last_ok = False    # whether the last tool call worked
 
 
 # ------------------------------------------------------------------ helpers
+def app_specs(mode: str, apps: tuple[list, dict]) -> list:
+    specs, mapping = apps
+    return [t for t in specs if mode != "read_only" or _app_read_only(mapping.get(t["function"]["name"]))]
+
+
+def allowed_tools(tools: list, specs: list, mapping: dict) -> dict:
+    names = {t["function"]["name"] for t in tools}
+    if toolbox.CALL in names:
+        names |= {t["function"]["name"] for t in specs}
+    return {name: mapping.get(name) for name in names}
+
+
 def tool_specs(mode: str, web: bool, apps: tuple[list, dict] = ([], {})) -> list:
     tools = [t for t in CODE_TOOLS if mode != "read_only" or t["function"]["name"] not in WRITE_TOOLS | EXEC_TOOLS]
-    specs, mapping = apps
-    if mode == "read_only":
-        specs = [t for t in specs if _app_read_only(mapping.get(t["function"]["name"]))]
+    specs = toolbox.pack(app_specs(mode, apps))
     return (tools + (agent.WEB_TOOLS if web else []) + ([browser.TOOL] if web and browser.available() else []) + specs
             + [DELEGATE_TOOL, agent.PLAN_TOOL, agent.ASK_TOOL])
 
@@ -123,8 +135,7 @@ def _app_read_only(entry) -> bool:
         return False
     conn, name = entry
     tool = next((t for t in conn.tools if t.name == name), None)
-    hints = getattr(tool, "annotations", None)
-    return bool(getattr(hints, "read_only_hint", None) or getattr(hints, "readOnlyHint", None))
+    return permissions.read_only(tool)
 
 
 def helper_tool_specs(web: bool) -> list:
@@ -245,12 +256,17 @@ def stop(sid: str):
         run.task.cancel()
 
 
-def decide(sid: str, step_id: str, approve: bool, always: bool = False, note: str = "") -> bool:
+def decide(sid: str, step_id: str, approve: bool, always: bool = False, note: str = "", admin: bool = False) -> bool:
     run = runs.get(sid)
     fut = run and run.approvals.get(step_id)
     if not fut or fut.done():
         return False
-    if approve and always:
+    app = run.approval_apps.get(step_id)
+    if approve and always and app:
+        if admin:
+            mcp.set_permission(app[0].cfg.get("id"), app[1], "allow")
+            audit.log(run.session["user_id"], "App tool always allowed", f"{app[0].cfg['name']}: {app[1]}")
+    elif approve and always:
         run.session["mode"] = "auto"
         _emit(sid, {"t": "session", "mode": "auto"})
     fut.set_result({"approve": approve, "note": note.strip()[:2000]})
@@ -470,7 +486,9 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
                  f"(e.g. --host 0.0.0.0) and open it by the device's network name or address (its hostname is {host!r}).")
     if (s.get("options") or {}).get("mcp") and mcp.conns:
         text += ("\nYou also have tools from the user's connected apps (MCP servers), named server__tool. They run on the "
-                 "encore server, not on the device; use them when the task needs them.")
+                 "encore server, not on the device; use them when the task needs them. In every mode, ones that delete, "
+                 "interrupt or send something wait for the user's approval. If one is declined or blocked, don't try to get "
+                 "the same effect another way, including with commands.")
     if settings.get("custom", "").strip():
         text += "\n\n## The user's custom instructions\n" + settings["custom"].strip()
     return text + _context_text(ctx)
@@ -641,7 +659,8 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
         while True:
             apps = app_tools(opts)
             tools = tool_specs(s["mode"], bool(opts.get("web")), apps)
-            names = {t["function"]["name"]: apps[1].get(t["function"]["name"]) for t in tools}
+            run.app_specs = app_specs(s["mode"], apps)
+            names = allowed_tools(tools, run.app_specs, apps[1])
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             if _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"])):
@@ -894,6 +913,10 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
         return _update_plan(run, idx, args)
     if name == "ask_user" and args is not None and name in allowed:
         return await _ask_user(run, idx, call["id"], args)
+    problem = None
+    if name == toolbox.CALL and args is not None and name in allowed:
+        target, args, problem = toolbox.unwrap(args, run.app_specs)
+        name = target or name
     step = {"type": "tool", "id": call["id"], "tool": name, "args": _display_args(name, args or {}), "status": "running"}
     if name == "browser":
         step["label"] = browser.describe(s["user_id"], args or {})
@@ -908,6 +931,8 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
 
     if args is None:
         return finish("error", "Error: the tool arguments were not valid JSON. Try again.", error="Invalid arguments")
+    if problem:
+        return finish("error", problem, error=problem.removeprefix("Error: ")[:500])
     if name not in allowed:
         why = ("not available in read-only mode" if name in WRITE_TOOLS | EXEC_TOOLS or (s["mode"] == "read_only" and name in app_tools(s["options"])[1])
                else "unknown")
@@ -916,15 +941,26 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
     if name == "delegate":
         return await _delegate(run, idx, p, step, args, finish)
 
-    app = allowed.get(name)
+    if name == toolbox.FIND:
+        return finish("done", toolbox.find(run.app_specs, str(args.get("query") or "")[:300]))
+
+    app, verdict, reason = allowed.get(name), "allow", ""
     if app:
         conn, tool, args = mcp.route(app, args)
         if conn is None:
             return finish("error", args, error=args[7:])
         app = (conn, tool)
         step.update(server=app[0].cfg["name"], app_tool=app[1])
-    if needs_approval(s["mode"], name, app):
+        verdict, reason = permissions.decide(conn, tool, args)
+        if verdict == "block":
+            return finish("error", "Error: the user has blocked this tool. Don't try to do the same thing another way.",
+                          error="Blocked in Settings → Connectors")
+    trusted = bool(app) and permissions.override(*app) == "allow"
+    if verdict == "ask" or (needs_approval(s["mode"], name, app) and not trusted):
         step["status"] = "approval"
+        if app:
+            step.update(preview_args=args, reason=reason)
+            run.approval_apps[call["id"]] = app
         if name == "write_file":
             step["preview"] = str(args.get("content", ""))[:20000]
         elif name == "edit_file":
@@ -942,7 +978,8 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
             decision = await fut
         finally:
             run.approvals.pop(call["id"], None)
-            for key in ("preview", "preview_old", "preview_new"):
+            run.approval_apps.pop(call["id"], None)
+            for key in ("preview", "preview_old", "preview_new", "preview_args", "reason"):
                 step.pop(key, None)
         _set_status(run, "running")
         if not decision["approve"]:

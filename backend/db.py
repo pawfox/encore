@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 );
 """
 
-JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history"}
+JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history", "permissions"}
 
 
 def connect():
@@ -148,6 +148,8 @@ def init():
         if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_auto_reasoning'").fetchone():
             c.execute("UPDATE model_connections SET reasoning_mode='auto' WHERE reasoning_mode='none' AND kind<>'anthropic'")
             c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_auto_reasoning','true')")
+        if "permissions" not in {row[1] for row in c.execute("PRAGMA table_info(mcp_servers)")}:
+            c.execute("ALTER TABLE mcp_servers ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'")
         usage_columns = {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}
         for name, definition in {"model": "TEXT",
                                  "cached_tokens": "INTEGER",   # prompt tokens the server had cached

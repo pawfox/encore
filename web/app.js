@@ -794,10 +794,13 @@ function stepHtml(s) {
   }
   if (s.type === "mcp") {
     const name = `${esc(s.server)} › ${esc(s.tool)}`;
-    const label = s.pending ? `<span class="shimmer">Using ${name}</span>` : s.error ? `${name} failed: ${esc(s.error)}` : `Used ${name}`;
+    const label = s.status === "approval" ? `<span class="shimmer">Waiting for your approval: ${name}</span>` :
+      s.status === "denied" ? `You declined ${name}${s.note ? `: ${esc(s.note)}` : ""}` : s.status === "expired" ? `Skipped ${name}: not approved in time` :
+      s.status === "stopped" ? `Stopped before ${name} ran` : s.pending ? `<span class="shimmer">Using ${name}</span>` : s.error ? `${name} failed: ${esc(s.error)}` : `Used ${name}`;
     const pv = !s.pending && s.preview && !s.error ? `<div class="preview">${esc(s.preview)}</div>` : "";
     return `<div class="step">${icon("plug")}<div class="what">${label}${pv}</div></div>`;
   }
+  if (s.type === "tools") return `<div class="step">${icon("search")}<div class="what">Looked for app tools: “${esc(s.query)}”</div></div>`;
   if (s.type === "browser") {
     if (s.pending) autoOpenBrowser();
     const where = !s.pending && s.url && s.url !== "about:blank" ? ` <span class="faint">· ${esc(s.title || host(s.url))}</span>` : "";
@@ -818,7 +821,7 @@ function stepHtml(s) {
 
 function assistantEl() {
   const wrap = document.createElement("div"); wrap.className = "msg assistant";
-  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="q-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
+  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="ap-slot"></div><div class="q-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
   return wrap;
 }
 
@@ -827,6 +830,30 @@ function setHTML(el, html) {
   if (el._html === html) return false;
   el._html = html; el.innerHTML = html;
   return true;
+}
+
+const waitingApprovals = steps => (steps || []).flatMap(s => s.type === "agent" ? waitingApprovals(s.steps) : s.type === "mcp" && s.status === "approval" ? [s] : []);
+
+function renderApprovals(slot, list) {
+  const ids = new Set(list.map(s => s.id));
+  [...slot.children].forEach(el => { if (!ids.has(el.dataset.id)) el.remove(); });
+  for (const s of list) {
+    if ([...slot.children].some(el => el.dataset.id === s.id)) continue;
+    const el = document.createElement("div"); el.className = "cstep approval"; el.dataset.id = s.id;
+    el.innerHTML = `<div class="ap-head">${icon("alert")}<div><strong>Let ${esc(s.server)} run <code>${esc(s.tool)}</code>?</strong><div class="meta">${esc(s.reason || "")}</div></div></div>
+      ${Object.keys(s.args || {}).length ? `<pre class="term">${esc(JSON.stringify(s.args, null, 2))}</pre>` : ""}
+      <div class="approve-bar"><input class="field" data-note placeholder="Optional note" maxlength="2000">
+      <button class="btn sm" data-d="yes">Approve</button>
+      ${S.user?.is_admin ? `<button class="btn ghost sm" data-d="always" title="Approve, and never ask again for this tool">Always allow</button>` : ""}
+      <button class="btn danger sm" data-d="no">Deny</button></div>`;
+    el.querySelectorAll("[data-d]").forEach(b => b.onclick = async () => {
+      el.querySelectorAll("button").forEach(x => x.disabled = true);
+      try {
+        await api(`/api/approvals/${s.id}/decide`, { body: { approve: b.dataset.d !== "no", always: b.dataset.d === "always", note: el.querySelector("[data-note]").value } });
+      } catch (e) { toast(e.message); el.querySelectorAll("button").forEach(x => x.disabled = false); }
+    });
+    slot.appendChild(el);
+  }
 }
 
 function fillAssistant(wrap, m, live, opts = {}) {
@@ -840,6 +867,8 @@ function fillAssistant(wrap, m, live, opts = {}) {
 
   const slot = wrap.querySelector(".act-slot");
   const steps = (m.steps || []).filter(s => s.type !== "memory" && s.type !== "notice" && s.type !== "question");
+  const approvals = live ? waitingApprovals(steps) : [];
+  renderApprovals(wrap.querySelector(".ap-slot"), approvals);
   const qSlot = wrap.querySelector(".q-slot"), questions = (m.steps || []).filter(s => s.type === "question");
   while (qSlot.children.length > questions.length) qSlot.lastElementChild.remove();
   questions.forEach((q, n) => {
@@ -857,7 +886,7 @@ function fillAssistant(wrap, m, live, opts = {}) {
     if (busy) {
       const p = steps.find(s => s.pending);
       const agents = steps.filter(s => s.type === "agent" && s.pending).length;
-      summary = `<span class="shimmer">${agents ? `${agents} agent${agents > 1 ? "s" : ""} working` : p ? (p.type === "search" ? "Searching the web" : p.type === "open" ? "Reading pages" : p.type === "image" ? "Creating an image" : "Using tools")
+      summary = `<span class="shimmer">${approvals.length ? "Waiting for your approval" : agents ? `${agents} agent${agents > 1 ? "s" : ""} working` : p ? (p.type === "search" ? "Searching the web" : p.type === "open" ? "Reading pages" : p.type === "image" ? "Creating an image" : "Using tools")
         : steps.length ? (opts.taskMode ? "Working" : "Thinking") : "Thinking"}</span>`;
     } else {
       const bits = [];
@@ -2057,7 +2086,7 @@ function runCard(t) {
     <div class="grow"><div class="ttl">${esc(t.title)}</div>
       <div class="meta">${t.status === "running" ? `running for ${dur(t.started)}${t.progress ? ` · ${t.progress} step${t.progress > 1 ? "s" : ""}` : ""}` :
         t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}`}</div></div>
-    ${stPill(t.status)}</div></div>`;
+    ${t.waiting ? `<span class="st waiting">Needs approval</span>` : stPill(t.status)}</div></div>`;
 }
 
 // The full NewTask body for an existing recurring task, so a pause/resume or edit resends everything.
@@ -2853,7 +2882,7 @@ Remote (http): https://your-server.example.com/mcp`;
 async function connectorsTab(p) {
   const admin = !!S.user.is_admin;
   p.innerHTML = `<div class="sec"><span class="lbl">Connectors (MCP)</span>
-    <div class="sub">${admin ? "Tools from connected apps." : "Only admins can manage connectors."}</div>
+    <div class="sub">${admin ? "Tools from connected apps. On Automatic, most run right away, and ones that delete, interrupt or send something ask first. Encore also checks what each call does, so a tool that usually runs may still ask." : "Only admins can manage connectors."}</div>
     ${admin ? `<div class="row" style="gap:8px"><button class="btn sm" id="addConn">${icon("plus")} Add connector</button><button class="btn ghost sm" id="importConn">Import JSON</button></div>` : ""}
     <div id="connForm"></div></div><div id="connList"><div class="empty-note"><span class="spin"></span></div></div>`;
   p.querySelectorAll(".btn svg.i").forEach(s => { s.style.width = s.style.height = "15px"; s.style.verticalAlign = "-3px"; });
@@ -2862,6 +2891,43 @@ async function connectorsTab(p) {
     $("importConn").onclick = importForm;
   }
   await refreshConns();
+}
+
+const openPermissions = new Set();
+function permissionSummary(c) {
+  const count = f => c.tools.filter(f).length;
+  const asks = count(t => t.mode === "ask" || (t.mode === "auto" && t.asks)), blocked = count(t => t.mode === "block");
+  return `Tool permissions <span class="faint">· ${asks} ask first${blocked ? ` · ${blocked} blocked` : ""}</span>`;
+}
+function toolPermissions(c) {
+  const rank = t => t.mode !== "auto" ? 0 : t.asks ? 1 : 2;
+  const rows = [...c.tools].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  return `<details class="tool-perms" ${openPermissions.has(c.id) ? "open" : ""}><summary>${icon("chev", "chev")}<span data-perm-summary>${permissionSummary(c)}</span></summary>
+    ${rows.length > 10 ? `<input class="field" data-perm-filter placeholder="Filter tools" aria-label="Filter tools">` : ""}
+    <div class="perm-list">${rows.map(t => `<label class="perm-row" title="${esc(t.description)}"><span>${esc(t.name)}</span>
+      <select class="field" data-perm="${esc(t.name)}">${[["auto", `Automatic (${t.asks ? "asks" : "runs"})`], ["allow", "Always allow"], ["ask", "Always ask"], ["block", "Block"]]
+        .map(([v, label]) => `<option value="${v}" ${t.mode === v ? "selected" : ""}>${label}</option>`).join("")}</select></label>`).join("")}</div></details>`;
+}
+function wireToolPermissions(root, list) {
+  root.querySelectorAll(".tool-perms").forEach(det => {
+    const c = list.find(x => x.id == det.closest(".conn").dataset.id);
+    det.addEventListener("toggle", () => openPermissions[det.open ? "add" : "delete"](c.id));
+    const filter = det.querySelector("[data-perm-filter]");
+    if (filter) filter.oninput = () => {
+      const q = filter.value.trim().toLowerCase();
+      det.querySelectorAll(".perm-row").forEach(r => r.hidden = !r.querySelector("select").dataset.perm.toLowerCase().includes(q));
+    };
+    det.querySelectorAll("[data-perm]").forEach(select => select.onchange = async () => {
+      const tool = c.tools.find(t => t.name === select.dataset.perm);
+      select.disabled = true;
+      try {
+        await api(`/api/mcp/${c.id}/permissions`, { method: "PUT", body: { tool: tool.name, mode: select.value } });
+        tool.mode = select.value;
+        det.querySelector("[data-perm-summary]").innerHTML = permissionSummary(c);
+      } catch (e) { select.value = tool.mode; toast(e.message); }
+      select.disabled = false;
+    });
+  });
 }
 
 async function refreshConns() {
@@ -2880,8 +2946,9 @@ async function refreshConns() {
         <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
         <button class="icon-btn" data-a="del" title="Remove">${icon("trash")}</button>` : ""}</div>
       ${c.error ? `<div class="cerr">${esc(c.error)}</div>` : ""}
-      ${c.tools.length ? `<div class="tools">${c.tools.map(t => `<span title="${esc(t.description)}">${esc(t.name)}</span>`).join("")}</div>` : ""}
+      ${!c.tools.length ? "" : admin ? toolPermissions(c) : `<div class="tools">${c.tools.map(t => `<span title="${esc(t.description)}">${esc(t.name)}</span>`).join("")}</div>`}
     </div>`).join("") : `<div class="empty-note">No connectors yet.</div>`;
+  wireToolPermissions(el, list);
   el.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
     const c = list.find(x => x.id == b.closest(".conn").dataset.id);
     const a = b.dataset.a;
@@ -2971,7 +3038,7 @@ async function accountTab(p) {
       <input class="field" type="password" id="pwNew" placeholder="New password (8+ characters)" autocomplete="new-password">
       <input class="field" type="password" id="pwNew2" placeholder="Confirm new password" autocomplete="new-password">
       <div><button class="btn sm" id="pwSave">Update password</button></div><div class="err" id="pwErr"></div></div></div>
-    <div class="sec"><span class="lbl">Recent activity</span><div class="sub">Sign-ins, device pairing and GPU-sharing decisions.</div><div id="auditList" class="audit-list"><span class="spin"></span></div></div>
+    <div class="sec"><span class="lbl">Recent activity</span><div class="sub">Sign-ins, device pairing, app approvals and GPU-sharing decisions.</div><div id="auditList" class="audit-list"><span class="spin"></span></div></div>
     ${admin ? `<div class="sec"><span class="lbl">Users</span><div class="sub">Chats are private; connectors are shared.</div>
       <div id="userList"></div>
       <form class="add-user-form" id="addUserForm">
@@ -3094,6 +3161,21 @@ $("bannerLoad").onclick = () => changeModel(true);
 
 function askNotify() { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); }
 
+const seenApprovals = new Set();
+function approvalHealth(list) {
+  for (const a of list) {
+    if (seenApprovals.has(a.id)) continue;
+    seenApprovals.add(a.id);
+    const target = a.path.slice(1);
+    if (location.hash === target && !document.hidden) continue;
+    const msg = `${a.server} › ${a.tool} needs your approval`;
+    toast(`${msg} — click to review`, () => go(target));
+    if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+      const n = new Notification("encore", { body: msg }); n.onclick = () => { focus(); go(target); };
+    }
+  }
+}
+
 async function health() {
   loadConnStatus();
   let h;
@@ -3136,6 +3218,7 @@ async function health() {
     if (modal.classList.contains("show") && curTab === "share") showTab("share");
   }
   S.sharePending = h.share_pending || 0;
+  approvalHealth(h.approvals || []);
   codeHealth(h.code || {});
   if (!S.controller) loadSuggestions();
   if (!S.renamingId && document.activeElement?.id !== "filter") await loadChats().catch(() => {});
@@ -3149,7 +3232,7 @@ const CODE_MODES = [
   ["read_only", "Read only", "Explores and answers. Never edits files or runs commands."],
   ["ask", "Ask first", "You approve every file change and command."],
   ["edits", "Auto-edit", "File edits apply right away. You approve each command."],
-  ["auto", "Autonomous", "Edits and commands run without asking."],
+  ["auto", "Autonomous", "Edits and commands run without asking. Risky app actions still ask."],
 ];
 const CODE_STATUS = { running: "Working", waiting: "Needs approval", idle: "Ready", error: "Failed" };
 const codePill = st => `<span class="st ${st === "idle" ? "done" : st}">${st === "running" ? '<span class="spin"></span>' : ""}${CODE_STATUS[st] || esc(st)}</span>`;
@@ -3703,6 +3786,7 @@ function codeStepLabel(st) {
     case "browser":
       if (run) autoOpenBrowser();
       return [icon("browser"), `${esc(st.label || a.action || "Browser")}${!run && st.url && st.url !== "about:blank" ? ` <span class="faint">${esc(st.title || host(st.url))}</span>` : ""}<button class="view-browser" data-view-browser>View</button>`];
+    case "find_tools": return [icon("search"), `${run ? "Looking" : "Looked"} for app tools: “${esc(a.query || "")}”`];
     case "delegate": return [icon("brain"), `${run ? "Helper working on" : st.status === "done" ? "Helper finished" : "Helper"} <span class="faint">${esc(a.title || String(a.task || "").slice(0, 80))}</span>`];
     default: return [icon("plug"), esc(st.tool)];
   }
@@ -3740,7 +3824,7 @@ function renderCodeStep(pe, st) {
   if (st.status === "approval") {
     if (st.tool === "write_file" && st.preview != null) bodyHtml = `<pre class="diff">${st.preview.split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
     else if (st.tool === "edit_file") bodyHtml = `<pre class="diff">${(st.preview_old || "").split("\n").map(l => `<span class="del">-${esc(l)}</span>`).join("")}${(st.preview_new || "").split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
-    else if (st.server) bodyHtml = `<pre class="term">${esc(JSON.stringify(st.args || {}, null, 2))}</pre>`;
+    else if (st.server) bodyHtml = `<pre class="term">${esc(JSON.stringify(st.preview_args || st.args || {}, null, 2))}</pre>`;
     else if (st.tool === "run_command") bodyHtml = `<pre class="term">$ ${esc(st.args?.command || "")}${st.args?.cwd ? `\n# in ${esc(st.args.cwd)}` : ""}${st.args?.timeout ? `\n# timeout ${st.args.timeout}s` : ""}</pre>`;
   } else if (st.tool === "delegate") {
     const lines = (st.steps || []).map(sub => { const [ic, label] = codeStepLabel(sub); return `<li class="${esc(sub.status)}">${ic}<span>${label}</span>${sub.status === "running" ? '<span class="spin"></span>' : ""}</li>`; }).join("");
@@ -3776,10 +3860,12 @@ function renderCodeStep(pe, st) {
   const ap = pe.querySelector(".cstep-approve");
   if (st.status !== "approval") { setHTML(ap, ""); return; }
   const what = st.server ? `Let ${esc(st.server)} run ${esc(st.app_tool || st.tool)}?` : st.tool === "run_command" ? "Run this command?" : st.tool === "write_file" ? "Write this file?" : "Apply this edit?";
-  if (setHTML(ap, `<div class="approve-bar"><strong>${what}</strong>
+  const always = !st.server ? `<button class="btn ghost sm" data-d="always" title="Switch this session to Autonomous and approve">Approve all</button>`
+    : S.user?.is_admin ? `<button class="btn ghost sm" data-d="always" title="Approve, and never ask again for this tool">Always allow</button>` : "";
+  if (setHTML(ap, `<div class="approve-bar"><strong>${what}</strong>${st.reason ? `<span class="meta">${esc(st.reason)}</span>` : ""}
       <input class="field" data-note placeholder="Optional note for the agent">
       <button class="btn sm" data-d="yes">Approve</button>
-      <button class="btn ghost sm" data-d="always" title="Switch this session to Autonomous and approve">Approve all</button>
+      ${always}
       <button class="btn danger sm" data-d="no">Deny</button></div>`)) {
     ap.querySelectorAll("[data-d]").forEach(b => b.onclick = async () => {
       ap.querySelectorAll("button").forEach(x => x.disabled = true);
