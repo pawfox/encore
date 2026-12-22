@@ -85,3 +85,34 @@ def check_rate(ip: str):
 
 def record_fail(ip: str):
     _fails[ip].append(time.time())
+
+
+CONFIRM_SECONDS = 600
+_confirmed: dict[str, float] = {}
+
+
+def check_password(user, password: str):
+    key = f"password:{user['id']}"
+    check_rate(key)
+    row = db.one("SELECT pw_hash FROM users WHERE id=?", user["id"])
+    if not row or not verify_password(password, row["pw_hash"]):
+        record_fail(key)
+        raise HTTPException(400, "Wrong password")
+
+
+def confirm_session(request: Request):
+    now = time.time()
+    for token in [t for t, until in _confirmed.items() if until < now]:
+        _confirmed.pop(token, None)
+    _confirmed[request.cookies.get(COOKIE)] = now + CONFIRM_SECONDS
+
+
+def is_confirmed(request: Request) -> bool:
+    return _confirmed.get(request.cookies.get(COOKIE), 0) > time.time()
+
+
+def confirmed_admin(request: Request):
+    u = admin_user(request)
+    if not is_confirmed(request):
+        raise HTTPException(403, "Enter your password again first")
+    return u

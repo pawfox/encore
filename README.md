@@ -29,6 +29,33 @@ the docker image includes it (headless chromium, about 300 MB; build with
 `--build-arg INSTALL_BROWSER=false` to leave it out). without docker, install it with
 `python -m playwright install --with-deps chromium`.
 
+## two-factor login
+
+turn it on under **Settings → Account**. it works with any authenticator app and asks for a code when
+you log in. save the recovery codes it shows you: each one works once if you lose your phone. an admin
+can turn it off for another user, and if nobody can get in, turn it off on the server:
+
+```
+docker compose exec encore python -m backend.twofactor off <username>
+```
+
+without docker, run the `python` part in the encore folder.
+
+## backups
+
+every night after 3 am, encore copies its database and the key for saved api keys into `data/backups` and
+keeps the last 7. those are on the same disk, so also download one now and then under **Settings →
+Account** (admins only). a download adds generated images. browser sign-ins aren't in any backup.
+
+to restore, pick a nightly copy or upload a file there, then restart encore:
+
+```
+docker compose restart encore
+```
+
+the current data is saved first, and everyone has to log in again. a backup holds everyone's chats and
+api keys, so keep it private. on windows, saved api keys only work on the computer that made the backup.
+
 ## reviews
 
 the old check-in agent is gone. to review your recent work, create a scheduled task under

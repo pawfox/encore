@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shlex
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -14,9 +15,10 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
-from . import agent, approvals, audit, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
-from .auth import admin_user, current_user
+from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers, twofactor
+from .auth import admin_user, confirmed_admin, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
 
@@ -26,12 +28,13 @@ STARTED_AT = time.monotonic()
 
 @asynccontextmanager
 async def lifespan(app):
+    backups.apply_pending()
     db.init()
     coder.init()
     titles.clean_existing_titles()
     await model_manager.start()
     bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker()),
-          asyncio.create_task(browser.reaper())]
+          asyncio.create_task(browser.reaper()), asyncio.create_task(backups.worker())]
     asyncio.create_task(mcp.start_all())
     asyncio.create_task(browser.probe())
     yield
@@ -77,14 +80,23 @@ def setup(c: Creds, response: Response):
     return {"ok": True}
 
 
+class LoginIn(Creds):
+    code: str = Field(default="", max_length=60)
+
+
 @app.post("/api/auth/login")
-def login(c: Creds, request: Request, response: Response):
+def login(c: LoginIn, request: Request, response: Response):
     ip = request.client.host if request.client else "?"
     auth.check_rate(ip)
     u = db.one("SELECT * FROM users WHERE username=?", c.username)
     if not u or not auth.verify_password(c.password, u["pw_hash"]):
         auth.record_fail(ip)
         raise HTTPException(401, "Wrong username or password")
+    if twofactor.is_on(u["id"]):
+        if not c.code.strip():
+            return {"ok": False, "needs_code": True}
+        if _check_code(u, c.code, ip) == "recovery":
+            audit.log(u["id"], "Recovery code used", f"from {ip}")
     auth.set_cookie(response, auth.create_session(u["id"]))
     audit.log(u["id"], "Signed in", f"from {ip}")
     return {"ok": True}
@@ -95,6 +107,72 @@ def logout(request: Request, response: Response):
     if tok := request.cookies.get(auth.COOKIE):
         db.run("DELETE FROM sessions WHERE token=?", tok)
     response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
+
+
+def _check_code(u, code: str, ip: str | None = None) -> str:
+    key = f"code:{u['id']}"
+    auth.check_rate(key)
+    used = twofactor.check(u["id"], code)
+    if not used:
+        auth.record_fail(key)
+        if ip:
+            auth.record_fail(ip)
+        raise HTTPException(401 if ip else 400, twofactor.WRONG)
+    return used
+
+
+class PasswordIn(BaseModel):
+    password: str
+
+
+class CodeIn(BaseModel):
+    code: str = Field(max_length=60)
+
+
+class PasswordAndCode(PasswordIn):
+    code: str = Field(max_length=60)
+
+
+@app.get("/api/auth/2fa")
+def two_factor_status(u=Depends(current_user)):
+    return twofactor.status(u["id"])
+
+
+@app.post("/api/auth/2fa/start")
+def two_factor_start(p: PasswordIn, u=Depends(current_user)):
+    auth.check_password(u, p.password)
+    try:
+        return twofactor.begin(u["id"], u["username"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/auth/2fa/enable")
+def two_factor_enable(c: CodeIn, request: Request, u=Depends(current_user)):
+    try:
+        codes = twofactor.finish(u["id"], c.code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    audit.log(u["id"], "Two-factor turned on")
+    return {"codes": codes}
+
+
+@app.post("/api/auth/2fa/codes")
+def two_factor_codes(p: PasswordAndCode, u=Depends(current_user)):
+    auth.check_password(u, p.password)
+    _check_code(u, p.code)
+    audit.log(u["id"], "New recovery codes")
+    return {"codes": twofactor.new_codes(u["id"])}
+
+
+@app.post("/api/auth/2fa/disable")
+def two_factor_disable(p: PasswordAndCode, u=Depends(current_user)):
+    auth.check_password(u, p.password)
+    _check_code(u, p.code)
+    twofactor.turn_off(u["id"])
+    audit.log(u["id"], "Two-factor turned off")
     return {"ok": True}
 
 
@@ -127,7 +205,8 @@ class NewUser(Creds):
 
 @app.get("/api/users")
 def list_users(_=Depends(admin_user)):
-    return db.all("SELECT id, username, is_admin, created FROM users ORDER BY id")
+    return db.all("SELECT id, username, is_admin, created, "
+                  "EXISTS(SELECT 1 FROM two_factor t WHERE t.user_id=users.id AND t.enabled=1) AS two_factor FROM users ORDER BY id")
 
 
 @app.post("/api/users")
@@ -145,6 +224,81 @@ def delete_user(uid: int, u=Depends(admin_user)):
     if uid == u["id"]:
         raise HTTPException(400, "You can't delete yourself")
     db.run("DELETE FROM users WHERE id=?", uid)
+    return {"ok": True}
+
+
+@app.delete("/api/users/{uid}/2fa")
+def reset_two_factor(uid: int, u=Depends(admin_user)):
+    if uid == u["id"]:
+        raise HTTPException(400, "Turn off your own two-factor login with a code.")
+    target = db.one("SELECT username FROM users WHERE id=?", uid)
+    if not target:
+        raise HTTPException(404, "User not found")
+    twofactor.turn_off(uid)
+    audit.log(uid, "Two-factor turned off", f"by {u['username']}")
+    audit.log(u["id"], "Two-factor turned off", f"for {target['username']}")
+    return {"ok": True}
+
+
+@app.get("/api/backups")
+def list_backups(request: Request, _=Depends(admin_user)):
+    return {**backups.status(), "confirmed": auth.is_confirmed(request)}
+
+
+@app.post("/api/backups/confirm")
+def confirm_backups(p: PasswordIn, request: Request, u=Depends(admin_user)):
+    auth.check_password(u, p.password)
+    auth.confirm_session(request)
+    return {"ok": True}
+
+
+@app.post("/api/backups/download")
+def prepare_backup(u=Depends(confirmed_admin)):
+    try:
+        backups.prepare_download(u["id"])
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(500, f"Couldn't make the backup: {exc}") from exc
+    return {"ok": True}
+
+
+@app.get("/api/backups/download")
+def download_backup(u=Depends(confirmed_admin)):
+    path = backups.download_path(u["id"])
+    if not path:
+        raise HTTPException(404, "Prepare the backup again.")
+    audit.log(u["id"], "Backup downloaded")
+    return FileResponse(path, media_type="application/zip", filename=f"encore-backup-{time.strftime('%Y-%m-%d')}.zip",
+                        background=BackgroundTask(path.unlink, missing_ok=True))
+
+
+@app.post("/api/backups/upload")
+async def upload_backup(request: Request, u=Depends(confirmed_admin)):
+    try:
+        await backups.receive(request.stream())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, f"Couldn't read the backup: {exc}") from exc
+    audit.log(u["id"], "Restore prepared", "from an uploaded file")
+    return {"ok": True}
+
+
+@app.post("/api/backups/{name}/restore")
+def restore_backup(name: str, u=Depends(confirmed_admin)):
+    try:
+        backups.stage_kept(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, f"Couldn't read the backup: {exc}") from exc
+    audit.log(u["id"], "Restore prepared", name)
+    return {"ok": True}
+
+
+@app.delete("/api/backups/restore")
+def cancel_restore(u=Depends(admin_user)):
+    backups.cancel_restore()
+    audit.log(u["id"], "Restore cancelled")
     return {"ok": True}
 
 

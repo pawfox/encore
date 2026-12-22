@@ -306,6 +306,9 @@ input[type=range] { width: 200px; accent-color: var(--green); }
 .message-doc { display:flex; align-items:center; gap:6px; margin-top:8px; padding:6px 10px; border:1px solid var(--border); border-radius:10px; background:var(--chip); font-size:13px; max-width:min(100%, 360px); }
 .message-doc span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .audit-list { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+.qr { display:block; width:200px; height:200px; border-radius:12px; background:#fff; }
+.codes { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:6px 16px; margin:0; padding:12px 14px; border:1px solid var(--border); border-radius:12px; font:13.5px ui-monospace,monospace; user-select:all; }
+.key-text { font:13px ui-monospace,monospace; word-break:break-all; user-select:all; }
 .audit-row { display:flex; align-items:baseline; gap:8px; font-size:13px; padding:6px 10px; border:1px solid var(--border); border-radius:10px; background:var(--panel); }
 .audit-action { font-weight:600; flex:none; }
 .audit-detail { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
@@ -647,7 +650,9 @@ button,a,input,textarea,select { -webkit-tap-highlight-color:transparent; }
 @media(max-width:600px) { .about-title .icon-btn { min-width:44px; min-height:44px; align-items:center; justify-content:center; }.about-rows { grid-template-columns:110px minmax(0,1fr); gap:12px; } }
 
 .composer-input-row { display:flex; align-items:flex-start; gap:8px; }
-.composer-input-row textarea { flex:1; min-width:0; width:0; }
+.composer-input-row textarea { flex:1; min-width:0; width:0; resize:none; }
+.composer-input-row textarea:placeholder-shown { overflow:hidden; white-space:nowrap; -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); }
+.composer-input-row textarea::placeholder { overflow:hidden; }
 .model-selector { display:inline-flex; align-items:center; justify-content:center; gap:5px; flex:none; background:none; color:var(--muted); border:0; border-radius:9px; padding:5px 8px; cursor:pointer; font-size:12px; min-height:30px; margin-top:-1px; }
 .model-selector .i { width:13px; height:13px; transform:rotate(90deg); }
 .model-selector:hover,.model-selector[aria-expanded=true] { background:var(--hover); color:var(--text); }

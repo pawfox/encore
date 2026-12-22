@@ -69,7 +69,9 @@
     <input class="field" id="authUser" placeholder="Username" autocomplete="username" required>
     <input class="field" id="authPass" type="password" placeholder="Password" autocomplete="current-password" required>
     <input class="field" id="authPass2" type="password" placeholder="Confirm password" autocomplete="new-password" hidden>
+    <input class="field" id="authCode" placeholder="Code" aria-label="Two-factor or recovery code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="60" hidden>
     <button class="btn" id="authBtn">Log in</button>
+    <button class="btn ghost" type="button" id="authBack" hidden>Back</button>
     <div class="err" id="authErr"></div>
     <footer class="project-credit"><a href="https://encore.auri.lol/" target="_blank" rel="noopener noreferrer"><span>Encore is open source.</span><span>Copyright 2026 auri &amp; contributors</span></a></footer>
   </form>

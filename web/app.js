@@ -51,7 +51,7 @@ let confirmationQueue = Promise.resolve();
 function confirmAction(message) {
   const show = () => new Promise(resolve => {
     const dialog = $("confirmDialog");
-    const verb = message.startsWith("Cancel") ? "Cancel reminder" : message.startsWith("Forget") ? "Forget" : message.startsWith("Remove") ? "Remove" : "Delete";
+    const verb = message.startsWith("Cancel") ? "Cancel reminder" : message.startsWith("Forget") ? "Forget" : message.startsWith("Remove") ? "Remove" : message.startsWith("Restore") ? "Restore" : message.startsWith("Turn off") ? "Turn off" : "Delete";
     $("confirmTitle").textContent = `${verb} confirmation`;
     $("confirmMessage").textContent = message;
     $("confirmAccept").textContent = verb;
@@ -95,19 +95,33 @@ function showAuth(setup) {
   $("authPass").autocomplete = setup ? "new-password" : "current-password";
   $("authBtn").textContent = setup ? "Create account" : "Log in";
   $("authErr").textContent = "";
+  $("authUser").hidden = $("authPass").hidden = false;
+  $("authCode").hidden = $("authBack").hidden = true; $("authCode").required = false; $("authCode").value = "";
   clearInterval(S.pollTimer); clearInterval(S.statsTimer);
   setTimeout(() => $("authUser").focus());
 }
+function showAuthCode() {
+  authMode = "code";
+  $("authTitle").textContent = "Enter your code";
+  $("authSub").textContent = "Open your authenticator app, or use one of your recovery codes.";
+  $("authUser").hidden = $("authPass").hidden = true;
+  $("authCode").hidden = $("authBack").hidden = false; $("authCode").required = true;
+  $("authErr").textContent = "";
+  setTimeout(() => $("authCode").focus());
+}
+$("authBack").onclick = () => { $("authPass").value = ""; showAuth(false); };
 $("authForm").onsubmit = async (e) => {
   e.preventDefault();
   const username = $("authUser").value.trim(), password = $("authPass").value;
   if (authMode === "setup" && password !== $("authPass2").value) { $("authErr").textContent = "Passwords don't match"; return; }
   $("authBtn").disabled = true;
   try {
-    await api(authMode === "setup" ? "/api/auth/setup" : "/api/auth/login", { body: { username, password } });
-    $("authPass").value = $("authPass2").value = "";
+    const code = authMode === "code" ? { code: $("authCode").value.trim() } : {};
+    const res = await api(authMode === "setup" ? "/api/auth/setup" : "/api/auth/login", { body: { username, password, ...code } });
+    if (res.needs_code) { showAuthCode(); return; }
+    $("authPass").value = $("authPass2").value = $("authCode").value = "";
     await boot();
-  } catch (err) { $("authErr").textContent = err.message; }
+  } catch (err) { $("authErr").textContent = err.message; if (authMode === "code") $("authCode").select(); }
   finally { $("authBtn").disabled = false; }
 };
 // =====================================================================
@@ -1627,7 +1641,22 @@ $("reasoningSlider").addEventListener("pointerup", event => {
 });
 $("closeReasoning").onclick = () => { $("reasoningMenu").hidePopover(); $("thinkToggle").focus(); };
 window.addEventListener("resize", () => { if ($("reasoningMenu").matches(":popover-open")) $("reasoningMenu").hidePopover(); });
-function autosize() { const el = $("input"); el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; }
+function fitPrompt(el) {
+  el.style.height = el.style.overflowY = "";
+  if (!el.value || !el.clientWidth) return;
+  el.style.height = el.scrollHeight + "px";
+  el.style.overflowY = el.scrollHeight > el.clientHeight + 1 ? "auto" : "hidden";
+}
+const promptWidths = new WeakMap();
+const promptObserver = new ResizeObserver(entries => {
+  for (const { target, contentRect } of entries) {
+    if (promptWidths.get(target) === contentRect.width) continue;
+    promptWidths.set(target, contentRect.width);
+    requestAnimationFrame(() => fitPrompt(target));
+  }
+});
+promptObserver.observe($("input"));
+function autosize() { fitPrompt($("input")); }
 $("input").addEventListener("input", () => { autosize(); updateComposer(); warmChat(); });
 
 // While you type, ask the model server to read the conversation so far, so the reply starts at once. The server
@@ -3044,6 +3073,123 @@ function importForm() {
   };
 }
 
+function qrSvg(rows) {
+  const size = rows.length + 8;
+  const path = rows.map((row, y) => [...row].map((c, x) => c === "1" ? `M${x + 4} ${y + 4}h1v1h-1z` : "").join("")).join("");
+  return `<svg class="qr" viewBox="0 0 ${size} ${size}" role="img" aria-label="QR code for your authenticator app" shape-rendering="crispEdges"><path fill="#fff" d="M0 0h${size}v${size}H0z"/><path fill="#000" d="${path}"/></svg>`;
+}
+
+async function twoFactorSection() {
+  const el = $("twoFactor"); if (!el) return;
+  let state;
+  try { state = await api("/api/auth/2fa"); } catch (e) { el.textContent = e.message; return; }
+  const run = async (button, action) => {
+    button.disabled = true; $("tfErr").textContent = "";
+    try { await action(); } catch (e) { if ($("tfErr")) $("tfErr").textContent = e.message; }
+    finally { button.disabled = false; }
+  };
+  const showCodes = (codes, title) => {
+    el.innerHTML = `<div class="sub">${title} Save these recovery codes somewhere other than your phone. Each one works once in place of a code from your app, and they won't be shown again.</div>
+      <div class="codes">${codes.map(c => `<span>${esc(c)}</span>`).join("")}</div>
+      <div class="row" style="gap:8px;margin-top:10px"><button class="btn ghost sm" id="tfCopy">Copy</button><button class="btn sm" id="tfDone">I've saved them</button></div>`;
+    $("tfCopy").onclick = () => copyCommand($("tfCopy"), codes.join("\n"), "Copied");
+    $("tfDone").onclick = twoFactorSection;
+  };
+  if (state.enabled) {
+    el.innerHTML = `<div class="sub">On. Logging in needs your password and a code from your authenticator app. ${state.codes_left} recovery code${state.codes_left === 1 ? "" : "s"} left.</div>
+      <form class="form-grid" id="tfForm" style="max-width:360px">
+        <input class="field" type="password" id="tfPass" placeholder="Current password" autocomplete="current-password" required>
+        <input class="field" id="tfCode" placeholder="Code from your app" autocomplete="one-time-code" autocapitalize="off" maxlength="60" required>
+        <div class="row" style="gap:8px"><button class="btn sm" id="tfNew">New recovery codes</button><button class="btn danger sm" id="tfOff">Turn off</button></div>
+        <div class="err" id="tfErr" role="status"></div></form>`;
+    $("tfForm").onsubmit = event => {
+      event.preventDefault();
+      const off = event.submitter === $("tfOff"), body = { password: $("tfPass").value, code: $("tfCode").value };
+      run(event.submitter || $("tfNew"), async () => {
+        const res = await api(`/api/auth/2fa/${off ? "disable" : "codes"}`, { body });
+        if (off) { toast("Two-factor login is off"); twoFactorSection(); } else showCodes(res.codes, "Your old recovery codes no longer work.");
+      });
+    };
+    return;
+  }
+  el.innerHTML = `<div class="sub">Ask for a code from an authenticator app as well as your password, so a stolen password isn't enough to get in.</div>
+    <form class="form-grid" id="tfForm" style="max-width:360px">
+      <input class="field" type="password" id="tfPass" placeholder="Current password" autocomplete="current-password" required>
+      <div><button class="btn sm" id="tfStart">Set up</button></div><div class="err" id="tfErr" role="status"></div></form>`;
+  $("tfForm").onsubmit = event => {
+    event.preventDefault();
+    run($("tfStart"), async () => {
+      const setup = await api("/api/auth/2fa/start", { body: { password: $("tfPass").value } });
+      el.innerHTML = `<div class="sub">Scan this with an authenticator app, or type in the key. Then enter the code it shows.</div>
+        <form class="form-grid" id="tfForm" style="max-width:360px">${qrSvg(setup.qr)}
+          <div class="key-text">${esc(setup.secret.match(/.{1,4}/g).join(" "))}</div>
+          <input class="field" id="tfCode" placeholder="6-digit code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required>
+          <div class="row" style="gap:8px"><button class="btn sm" id="tfOn">Turn on</button><button class="btn ghost sm" type="button" id="tfCancel">Cancel</button></div>
+          <div class="err" id="tfErr" role="status"></div></form>`;
+      $("tfCancel").onclick = twoFactorSection;
+      $("tfForm").onsubmit = e => {
+        e.preventDefault();
+        run($("tfOn"), async () => showCodes((await api("/api/auth/2fa/enable", { body: { code: $("tfCode").value } })).codes, "Two-factor login is on, and your other devices were logged out."));
+      };
+      $("tfCode").focus();
+    });
+  };
+}
+
+const fileSize = n => n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : n < 1e9 ? `${(n / 1e6).toFixed(1)} MB` : `${(n / 1e9).toFixed(2)} GB`;
+
+async function backupsSection() {
+  const el = $("backups"); if (!el) return;
+  let state;
+  try { state = await api("/api/backups"); } catch (e) { el.textContent = e.message; return; }
+  const { backups, pending, errors, confirmed } = state;
+  el.innerHTML = `<div class="sub">Encore saves a copy of its database every night and keeps the last 7 on this server. Download one now and then too, in case the server's disk fails: a download also includes generated images.</div>
+    ${errors.backup ? `<div class="err">The last nightly backup failed: ${esc(errors.backup)}</div>` : ""}
+    ${errors.restore ? `<div class="err">The restore didn't work, so nothing was changed: ${esc(errors.restore)}</div>` : ""}
+    ${pending ? `<div class="conn row"><div class="grow"><div>Restart Encore to finish restoring</div><div class="meta">From ${esc(pending.source || "a backup")}. Anything you do before restarting will be replaced.</div></div><button class="btn ghost sm" id="bkCancel">Cancel</button></div>` : ""}
+    <div>${backups.map(b => `<div class="conn row" style="padding:8px 12px"><div class="grow"><div>${fmtTime(b.created)}</div>
+      <div class="meta">${b.kind === "nightly" ? "Nightly" : "Before a restore"} · ${fileSize(b.size)}</div></div>
+      ${confirmed ? `<button class="btn ghost sm" data-restore="${esc(b.name)}">Restore</button>` : ""}</div>`).join("") || `<div class="sub">No backups yet. The first one is made after 3 AM.</div>`}</div>
+    ${confirmed ? `<div class="row" style="gap:8px;margin-top:10px"><button class="btn sm" id="bkDownload">Download a backup</button><button class="btn ghost sm" id="bkUpload">Restore from a file</button><input type="file" id="bkFile" accept=".zip,application/zip" hidden></div>
+      <div class="meta" style="margin-top:8px">A backup holds everyone's chats and saved API keys, so keep it private.</div>`
+      : `<form class="row" id="bkForm" style="gap:8px;max-width:420px;margin-top:10px"><input class="field" type="password" id="bkPass" placeholder="Enter your password to download or restore" autocomplete="current-password" required><button class="btn sm" id="bkGo">Continue</button></form>`}
+    <div class="err" id="bkErr" role="status"></div>`;
+  const run = async (button, label, action) => {
+    const text = button.textContent; button.disabled = true; button.textContent = label; $("bkErr").textContent = "";
+    try { await action(); } catch (e) { if ($("bkErr")) $("bkErr").textContent = e.message; }
+    finally { button.disabled = false; button.textContent = text; }
+  };
+  const warning = "Everything goes back to how it was then, for every user: chats, tasks, passwords, two-factor settings and paired devices. Encore saves a copy of the current data first, and everyone has to log in again.";
+  if (pending) $("bkCancel").onclick = () => run($("bkCancel"), "Cancelling…", async () => { await api("/api/backups/restore", { method: "DELETE" }); backupsSection(); });
+  if (!confirmed) {
+    $("bkForm").onsubmit = event => {
+      event.preventDefault();
+      run($("bkGo"), "Checking…", async () => { await api("/api/backups/confirm", { body: { password: $("bkPass").value } }); backupsSection(); });
+    };
+    return;
+  }
+  $("bkDownload").onclick = () => run($("bkDownload"), "Preparing…", async () => {
+    await api("/api/backups/download", { body: {} });
+    const a = document.createElement("a"); a.href = "/api/backups/download"; a.download = "";
+    document.body.appendChild(a); a.click(); a.remove();
+  });
+  $("bkUpload").onclick = () => $("bkFile").click();
+  $("bkFile").onchange = async () => {
+    const file = $("bkFile").files[0]; $("bkFile").value = "";
+    if (!file || !await confirmAction(`Restore ${file.name}? ${warning}`)) return;
+    run($("bkUpload"), "Checking the file…", async () => {
+      const r = await fetch("/api/backups/upload", { method: "POST", headers: { "Content-Type": "application/zip" }, body: file });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Error ${r.status}`);
+      backupsSection();
+    });
+  };
+  el.querySelectorAll("[data-restore]").forEach(b => b.onclick = async () => {
+    const when = fmtTime(backups.find(x => x.name === b.dataset.restore).created);
+    if (!await confirmAction(`Restore the backup from ${when}? ${warning}`)) return;
+    run(b, "Checking…", async () => { await api(`/api/backups/${b.dataset.restore}/restore`, { body: {} }); backupsSection(); });
+  });
+}
+
 async function accountTab(p) {
   const admin = !!S.user.is_admin;
   p.innerHTML = `
@@ -3057,6 +3203,7 @@ async function accountTab(p) {
       <input class="field" type="password" id="pwNew" placeholder="New password (8+ characters)" autocomplete="new-password">
       <input class="field" type="password" id="pwNew2" placeholder="Confirm new password" autocomplete="new-password">
       <div><button class="btn sm" id="pwSave">Update password</button></div><div class="err" id="pwErr"></div></div></div>
+    <div class="sec"><span class="lbl">Two-factor login</span><div id="twoFactor"><span class="spin"></span></div></div>
     <div class="sec"><span class="lbl">Recent activity</span><div class="sub">Sign-ins, device pairing, app approvals and GPU-sharing decisions.</div><div id="auditList" class="audit-list"><span class="spin"></span></div></div>
     ${admin ? `<div class="sec"><span class="lbl">Users</span><div class="sub">Chats are private; connectors are shared.</div>
       <div id="userList"></div>
@@ -3064,6 +3211,7 @@ async function accountTab(p) {
         <label class="add-user-field" for="nuName">Username<input class="field" id="nuName" placeholder="Username" autocomplete="off" required></label>
         <label class="add-user-field" for="nuPass">Password<input class="field" type="password" id="nuPass" placeholder="Password" autocomplete="new-password" required></label>
         <div class="add-user-actions"><label class="user-admin-option" for="nuAdmin"><input type="checkbox" id="nuAdmin"><span>Admin</span></label><button class="btn sm" id="nuAdd" type="submit">Add user</button></div></form><div class="err" id="nuErr"></div></div>
+    <div class="sec"><span class="lbl">Backups</span><div id="backups"><span class="spin"></span></div></div>
     <div class="sec"><span class="lbl">Tool limits</span><div class="sub">The most tool calls (searches, page reads, connector and file actions) one reply can make. Applies to everyone.</div>
       <form class="form-grid" id="toolLimitsForm" style="max-width:480px;margin-top:8px"><div class="inline">
         <div><label for="tlChat">Chat messages</label><input class="field" type="number" id="tlChat" min="1" required></div>
@@ -3086,11 +3234,13 @@ async function accountTab(p) {
       $("pwErr").textContent = ""; ["pwOld", "pwNew", "pwNew2"].forEach(i => $(i).value = ""); toast("Password updated. Other devices were logged out.");
     } catch (e) { $("pwErr").textContent = e.message; }
   };
+  twoFactorSection();
   api("/api/audit").then(events => {
     const el = $("auditList");
     el.innerHTML = events.length ? events.map(e => `<div class="audit-row"><span class="audit-action">${esc(e.action)}</span>${e.detail ? `<span class="audit-detail">${esc(e.detail)}</span>` : ""}<span class="audit-when">${new Date(e.created * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span></div>`).join("") : `<div class="sub">Nothing yet.</div>`;
   }).catch(() => { const el = $("auditList"); if (el) el.textContent = "Couldn't load activity."; });
   if (!admin) return;
+  backupsSection();
   const limitFields = { chat: "tlChat", task: "tlTask", coding: "tlCoding" };
   let limitDefaults = {};
   const showLimits = limits => {
@@ -3112,8 +3262,14 @@ async function accountTab(p) {
   const loadUsers = async () => {
     const users = await api("/api/users");
     $("userList").innerHTML = users.map(u => `<div class="conn row" style="padding:8px 12px"><span class="avatar">${esc(u.username[0])}</span>
-      <div class="grow"><div>${esc(u.username)}</div><div class="meta">${u.is_admin ? "Admin" : "User"} · added ${ago(u.created)}</div></div>
+      <div class="grow"><div>${esc(u.username)}</div><div class="meta">${u.is_admin ? "Admin" : "User"} · added ${ago(u.created)}${u.two_factor ? " · two-factor on" : ""}</div></div>
+      ${u.id !== S.user.id && u.two_factor ? `<button class="btn ghost sm" data-reset="${u.id}">Turn off two-factor</button>` : ""}
       ${u.id !== S.user.id ? `<button class="icon-btn" data-del="${u.id}" title="Delete user">${icon("trash")}</button>` : ""}</div>`).join("");
+    $("userList").querySelectorAll("[data-reset]").forEach(b => b.onclick = async () => {
+      const u = users.find(x => x.id == b.dataset.reset);
+      if (!await confirmAction(`Turn off two-factor login for ${u.username}? Only do this if they've lost their phone and recovery codes. They'll log in with just their password.`)) return;
+      await api(`/api/users/${u.id}/2fa`, { method: "DELETE" }).catch(e => toast(e.message)); loadUsers();
+    });
     $("userList").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
       const u = users.find(x => x.id == b.dataset.del);
       if (!await confirmAction(`Delete ${u.username} and all their chats and tasks?`)) return;
@@ -3657,8 +3813,9 @@ function renderCodeComposer(rebuild = false) {
       (cid, model) => { c.o.connection_id = cid; c.o.model = model; refreshCodePickers(); });
     wireReasoningPicker("csThinkToggle", "csReasoningMenu", level => { c.o.reasoning_level = level; refreshCodePickers(); });
     const input = $("csInput");
+    promptObserver.observe(input);
     input.oninput = () => {
-      input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 260) + "px"; renderCodeComposer();
+      fitPrompt(input); renderCodeComposer();
       if (input.value.trim() && !busyNow()) warmSoon("code:" + c.id, `/api/code/sessions/${c.id}/warm`, { ...c.o });
     };
     input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("csSend").disabled && !busyNow()) $("csSend").click(); } };
@@ -3667,7 +3824,7 @@ function renderCodeComposer(rebuild = false) {
       if (busyNow()) { btn.disabled = true; try { await api(`/api/code/sessions/${id}/stop`, { body: {} }); } catch (e) { toast(e.message); } btn.disabled = false; return; }
       const prompt = input.value.trim(); if (!prompt) return;
       btn.disabled = true;
-      try { await api(`/api/code/sessions/${id}/messages`, { body: { prompt, ...c.o } }); Object.assign(c.session.options, c.o); input.value = ""; input.style.height = "auto"; stick = true; }
+      try { await api(`/api/code/sessions/${id}/messages`, { body: { prompt, ...c.o } }); Object.assign(c.session.options, c.o); input.value = ""; fitPrompt(input); stick = true; }
       catch (e) { toast(e.message); }
       btn.disabled = false; renderCodeComposer();
     };
